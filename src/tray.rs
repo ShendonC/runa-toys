@@ -28,8 +28,6 @@ pub const ID_OPEN_LOG: usize = 1007;
 pub const ID_LAUNCH_COLOR: usize = 1008;
 pub const ID_LAUNCH_OCR: usize = 1009;
 pub const ID_LAUNCH_SNIP_QUICK: usize = 1010;
-pub const ID_LAUNCH_SNIP_EDIT: usize = 1011;
-pub const ID_TOGGLE_SNIP: usize = 1012;
 pub const ID_TOGGLE_SNIP_REPLACE: usize = 1013;
 pub const ID_TOGGLE_SNIP_AUTOSAVE: usize = 1014;
 
@@ -104,11 +102,8 @@ pub fn show_context_menu(hwnd: HWND, cfg: &Config, warnings: &[String], pinned: 
         let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_SETTINGS, PCWSTR(w_panel.as_ptr()));
         let _ = SetMenuDefaultItem(menu, ID_OPEN_SETTINGS as u32, 0);
 
-        let w_snip_q = to_wide("Capture Screen (Ctrl+Alt+S)");
+        let w_snip_q = to_wide("Capture Screen (PrintScreen / Win+Shift+S)");
         let _ = AppendMenuW(menu, MF_STRING, ID_LAUNCH_SNIP_QUICK, PCWSTR(w_snip_q.as_ptr()));
-
-        let w_snip_e = to_wide("Capture & Markup (Ctrl+Alt+Shift+S)");
-        let _ = AppendMenuW(menu, MF_STRING, ID_LAUNCH_SNIP_EDIT, PCWSTR(w_snip_e.as_ptr()));
 
         let w_pick = to_wide("Launch Color Picker (Win+Shift+C)");
         let _ = AppendMenuW(menu, MF_STRING, ID_LAUNCH_COLOR, PCWSTR(w_pick.as_ptr()));
@@ -120,14 +115,9 @@ pub fn show_context_menu(hwnd: HWND, cfg: &Config, warnings: &[String], pinned: 
 
         let items = [
             (
-                ID_TOGGLE_SNIP,
-                cfg.snip_enabled,
-                "Snip & Quick Markup (Ctrl+Alt+S)",
-            ),
-            (
                 ID_TOGGLE_SNIP_REPLACE,
-                cfg.snip_replace_printscreen,
-                "Take Over PrintScreen / Win+Shift+S",
+                cfg.snip_enabled && cfg.snip_replace_printscreen,
+                "Snip & Quick Markup (PrintScreen / Win+Shift+S)",
             ),
             (
                 ID_TOGGLE_SNIP_AUTOSAVE,

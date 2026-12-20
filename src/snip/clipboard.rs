@@ -6,16 +6,20 @@ use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
+use windows::Win32::UI::Shell::{FOLDERID_Screenshots, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
 
 /// Encodes straight RGBA8 pixels into a fast lossless PNG byte buffer.
 pub fn encode_png_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -54,7 +58,7 @@ pub fn build_cf_dib_payload(rgba: &[u8], width: u32, height: u32) -> Result<Vec<
     let hdr = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: width as i32,
-        biHeight: height as i32, // Positive height = bottom-up DIB (maximally compatible)
+        biHeight: height as i32,
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
@@ -77,7 +81,6 @@ pub fn build_cf_dib_payload(rgba: &[u8], width: u32, height: u32) -> Result<Vec<
         let row_start = y * row_stride;
         let row = &rgba[row_start..row_start + row_stride];
         for px in row.chunks_exact(4) {
-            // Composite alpha over dark background for opaque CF_DIB consumers (PNG preserves true alpha)
             let a = px[3] as u16;
             let r = ((px[0] as u16 * a) / 255) as u8;
             let g = ((px[1] as u16 * a) / 255) as u8;
@@ -105,23 +108,23 @@ unsafe fn alloc_global_copy(bytes: &[u8]) -> Result<HGLOBAL, String> {
     Ok(hmem)
 }
 
-/// Synchronously writes BOTH "PNG" (for transparency & sharp paste in Discord/Chrome/WhatsApp)
-/// and CF_DIB (for universal Win32 apps) to the Windows clipboard with retry backoff.
-/// Never uses delayed rendering (NULL handles), preventing Windows 11 Ctrl+C hangs.
-pub fn copy_rgba_to_clipboard(rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
-    let png_bytes = encode_png_bytes(rgba, width, height)?;
-    let dib_bytes = build_cf_dib_payload(rgba, width, height)?;
-
+/// Writes pre-encoded PNG bytes + CF_DIB payload synchronously to the Windows clipboard
+/// using a valid owning HWND (100% MSDN-compliant, zero delayed rendering, zero Ctrl+C hangs).
+pub fn write_encoded_to_clipboard(
+    owner: HWND,
+    png_bytes: &[u8],
+    dib_bytes: &[u8],
+) -> Result<(), String> {
     unsafe {
         let png_fmt = RegisterClipboardFormatW(w!("PNG"));
 
         let mut opened = false;
         for _ in 0..12 {
-            if OpenClipboard(HWND::default()).is_ok() {
+            if OpenClipboard(owner).is_ok() {
                 opened = true;
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(12));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         if !opened {
             return Err("OpenClipboard failed after 12 retries".to_string());
@@ -136,7 +139,7 @@ pub fn copy_rgba_to_clipboard(rgba: &[u8], width: u32, height: u32) -> Result<()
         let mut last_err = String::new();
 
         if png_fmt != 0 {
-            match alloc_global_copy(&png_bytes) {
+            match alloc_global_copy(png_bytes) {
                 Ok(hmem) => {
                     if let Err(e) = SetClipboardData(png_fmt, HANDLE(hmem.0)) {
                         let _ = GlobalFree(hmem);
@@ -149,7 +152,7 @@ pub fn copy_rgba_to_clipboard(rgba: &[u8], width: u32, height: u32) -> Result<()
             }
         }
 
-        match alloc_global_copy(&dib_bytes) {
+        match alloc_global_copy(dib_bytes) {
             Ok(hmem) => {
                 if let Err(e) = SetClipboardData(CF_DIB, HANDLE(hmem.0)) {
                     let _ = GlobalFree(hmem);
@@ -175,7 +178,52 @@ pub fn copy_rgba_to_clipboard(rgba: &[u8], width: u32, height: u32) -> Result<()
     Ok(())
 }
 
+/// Encodes PNG + CF_DIB once (safe on a worker thread).
+pub fn encode_clipboard_bundle(rgba: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let png_bytes = encode_png_bytes(rgba, width, height)?;
+    let dib_bytes = build_cf_dib_payload(rgba, width, height)?;
+    Ok((png_bytes, dib_bytes))
+}
+
+/// Reads plain UTF-16 text from the Windows clipboard (used for Ctrl+V inside inline Text tool).
+pub fn read_clipboard_text(max_chars: usize) -> Option<String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let result = (|| -> Option<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hmem = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < max_chars * 2 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hmem);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 pub fn default_screenshots_dir() -> PathBuf {
+    unsafe {
+        if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_DEFAULT, None) {
+            if !pwstr.is_null() {
+                let s = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if !s.trim().is_empty() {
+                    return PathBuf::from(s);
+                }
+            }
+        }
+    }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let pictures = PathBuf::from(&profile).join("Pictures").join("Screenshots");
         if pictures.exists() {
@@ -198,10 +246,8 @@ pub fn generate_timestamped_filename() -> String {
     )
 }
 
-pub fn save_png_quick(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
+pub fn write_png_bytes_quick(
+    png_bytes: &[u8],
     custom_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let dir = custom_dir
@@ -226,8 +272,7 @@ pub fn save_png_quick(
         }
     }
 
-    let bytes = encode_png_bytes(rgba, width, height)?;
-    fs::write(&path, &bytes).map_err(|e| format!("failed to write PNG: {e}"))?;
+    fs::write(&path, png_bytes).map_err(|e| format!("failed to write PNG: {e}"))?;
     Ok(path)
 }
 
@@ -303,17 +348,14 @@ mod tests {
 
     #[test]
     fn builds_bottom_up_32bpp_dib_with_correct_header() {
-        // Row 0 = Red, Row 1 = Blue
         let rgba = vec![
-            255, 0, 0, 255, // (0,0) Red
-            0, 0, 255, 255, // (0,1) Blue
+            255, 0, 0, 255,
+            0, 0, 255, 255,
         ];
         let dib = build_cf_dib_payload(&rgba, 1, 2).expect("dib build");
         let hdr_len = std::mem::size_of::<BITMAPINFOHEADER>();
         assert_eq!(dib.len(), hdr_len + 8);
-        // Bottom-up: first stored row is y=1 (Blue -> BGRA = [255, 0, 0, 255])
         assert_eq!(&dib[hdr_len..hdr_len + 4], &[255, 0, 0, 255]);
-        // Second stored row is y=0 (Red -> BGRA = [0, 0, 255, 255])
         assert_eq!(&dib[hdr_len + 4..hdr_len + 8], &[0, 0, 255, 255]);
     }
 }

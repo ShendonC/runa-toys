@@ -13,7 +13,10 @@ use crate::theme::{
     scale_px, WEIGHT_BOLD, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
 };
 use capture::{capture_virtual_screen, enumerate_snap_windows, hit_test_window, WindowSnapRect};
-use clipboard::{copy_rgba_to_clipboard, save_png_dialog, save_png_quick};
+use clipboard::{
+    encode_clipboard_bundle, read_clipboard_text, save_png_dialog, write_encoded_to_clipboard,
+    write_png_bytes_quick,
+};
 use markup::{
     constrain_shift, render_composition_rgba, Annotation, MarkupDoc, MarkupTool, Pt, Rgba,
     PALETTE_SWATCHES, STROKE_SIZES,
@@ -21,36 +24,182 @@ use markup::{
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
     DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect, GetDC, GetStockObject, InvalidateRect,
     LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC,
-    NULL_BRUSH, PAINTSTRUCT, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    HBITMAP, HDC, NULL_BRUSH, PAINTSTRUCT, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN,
-    VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE,
+    VK_F4, VK_MENU, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, PostMessageW, RegisterClassExW,
-    SetCursor, SetForegroundWindow, ShowWindow, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_CROSS,
-    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_SHOW,
-    WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
+    GetWindowThreadProcessId, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
+    SetForegroundWindow, ShowWindow, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_SHOW, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_APP_SNIP_TO_COLOR: u32 = WM_APP + 50;
 pub const WM_APP_SNIP_TO_OCR: u32 = WM_APP + 51;
 pub const WM_APP_SNIP_MARKUP_CHANGED: u32 = WM_APP + 52;
+pub const WM_APP_SNIP_TOAST: u32 = WM_APP + 53;
+pub const WM_APP_SNIP_SAVE_AS: u32 = WM_APP + 54;
+pub const WM_APP_CLI_SNIP_QUICK: u32 = WM_APP + 55;
+pub const WM_APP_CLI_SNIP_EDIT: u32 = WM_APP + 56;
 
 const OVERLAY_CLASS: PCWSTR = w!("RunaToysSnipOverlay");
 
 static HUB_HWND: AtomicIsize = AtomicIsize::new(0);
+static SNIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SAVE_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct PendingToast {
+    title: String,
+    subtitle: String,
+    kind: ToastKind,
+    clipboard_bundle: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+struct PendingSaveAs {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    save_dir: Option<PathBuf>,
+}
+
+static PENDING_TOAST: OnceLock<Mutex<Option<PendingToast>>> = OnceLock::new();
+static PENDING_SAVE_AS: OnceLock<Mutex<Option<PendingSaveAs>>> = OnceLock::new();
+
+fn toast_slot() -> &'static Mutex<Option<PendingToast>> {
+    PENDING_TOAST.get_or_init(|| Mutex::new(None))
+}
+
+fn save_as_slot() -> &'static Mutex<Option<PendingSaveAs>> {
+    PENDING_SAVE_AS.get_or_init(|| Mutex::new(None))
+}
+
+fn post_async_toast(
+    title: String,
+    subtitle: String,
+    kind: ToastKind,
+    clipboard_bundle: Option<(Vec<u8>, Vec<u8>)>,
+) {
+    if let Ok(mut g) = toast_slot().lock() {
+        *g = Some(PendingToast {
+            title,
+            subtitle,
+            kind,
+            clipboard_bundle,
+        });
+    }
+    let hub = HWND(HUB_HWND.load(Ordering::Relaxed) as *mut _);
+    if !hub.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(hub, WM_APP_SNIP_TOAST, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn handle_snip_toast(hub_hwnd: HWND) {
+    let item = toast_slot().lock().ok().and_then(|mut g| g.take());
+    if let Some(t) = item {
+        if let Some((png_bytes, dib_bytes)) = t.clipboard_bundle {
+            if let Err(e) = write_encoded_to_clipboard(hub_hwnd, &png_bytes, &dib_bytes) {
+                show_osd_toast_styled("Falha no Ctrl+C", &e, ToastKind::Error);
+                return;
+            }
+        }
+        show_osd_toast_styled(&t.title, &t.subtitle, t.kind);
+    }
+}
+
+pub fn handle_snip_save_as(owner: HWND) {
+    let Some(job) = save_as_slot().lock().ok().and_then(|mut g| g.take()) else {
+        return;
+    };
+    if SAVE_DIALOG_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let res = save_png_dialog(
+        owner,
+        &job.rgba,
+        job.width,
+        job.height,
+        job.save_dir.as_deref(),
+    );
+    SAVE_DIALOG_OPEN.store(false, Ordering::Release);
+    match res {
+        Ok(Some(path)) => show_osd_toast_styled(
+            "Captura salva",
+            &path.file_name().unwrap_or_default().to_string_lossy(),
+            ToastKind::Success,
+        ),
+        Ok(None) => {}
+        Err(e) => show_osd_toast_styled("Falha ao salvar", &e, ToastKind::Error),
+    }
+}
+
+/// Offloads PNG + CF_DIB encoding and optional auto-save to a worker thread, then posts the
+/// ready bundle back to HUB_HWND so OpenClipboard(hub_hwnd) runs with a valid owning HWND (< 2 ms).
+pub fn dispatch_async_export_copy(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    auto_save: bool,
+    save_dir: Option<PathBuf>,
+) {
+    std::thread::spawn(move || match encode_clipboard_bundle(&rgba, w, h) {
+        Ok((png_bytes, dib_bytes)) => {
+            let mut sub = format!("{w} x {h} px na area de transferencia");
+            if auto_save {
+                if let Ok(path) = write_png_bytes_quick(&png_bytes, save_dir.as_deref()) {
+                    let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                    sub = format!("{w} x {h} px  |  Salvo: {fname}");
+                }
+            }
+            post_async_toast(
+                "Captura copiada".to_string(),
+                sub,
+                ToastKind::Success,
+                Some((png_bytes, dib_bytes)),
+            );
+        }
+        Err(e) => post_async_toast("Falha no Ctrl+C".to_string(), e, ToastKind::Error, None),
+    });
+}
+
+/// Offloads single-pass PNG encode + quick save to a worker thread and copies on HUB_HWND.
+pub fn dispatch_async_export_save_quick(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    save_dir: Option<PathBuf>,
+) {
+    std::thread::spawn(move || match encode_clipboard_bundle(&rgba, w, h) {
+        Ok((png_bytes, dib_bytes)) => match write_png_bytes_quick(&png_bytes, save_dir.as_deref()) {
+            Ok(path) => post_async_toast(
+                "Captura salva e copiada".to_string(),
+                path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                ToastKind::Success,
+                Some((png_bytes, dib_bytes)),
+            ),
+            Err(e) => post_async_toast("Falha ao salvar".to_string(), e, ToastKind::Error, None),
+        },
+        Err(e) => post_async_toast("Falha ao salvar".to_string(), e, ToastKind::Error, None),
+    });
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureShape {
@@ -115,7 +264,6 @@ enum HitAction {
     OcrSelection,
     PinSelection,
     Tool(MarkupTool),
-    ToggleShapesTray,
     Undo,
     Redo,
     Discard,
@@ -159,7 +307,7 @@ enum DragOp {
     ResizeCrop { handle: ResizeHandle, start_x: i32, start_y: i32, orig: VirtualRect },
     DrawDraft { start_x: f32, start_y: f32 },
     MoveSelected { idx: usize, last_x: f32, last_y: f32, snapshotted: bool },
-    Erasing,
+    Erasing { last_x: f32, last_y: f32, snapshotted: bool },
 }
 
 struct SnipSession {
@@ -171,6 +319,7 @@ struct SnipSession {
     dim_hbm: HBITMAP,
     back_hbm: HBITMAP,
     comp_hbm: HBITMAP,
+    comp_bits: *mut u8,
     comp_w: i32,
     comp_h: i32,
     comp_dirty: bool,
@@ -179,7 +328,6 @@ struct SnipSession {
     quick_markup: bool,
     auto_save: bool,
     save_dir: Option<PathBuf>,
-    active_monitor: VirtualRect,
     active_work: VirtualRect,
     dpi: u32,
     // Selection in overlay-local coordinates (0..vscreen.width, 0..vscreen.height)
@@ -199,10 +347,9 @@ struct SnipSession {
     text_pill_bg: bool,
     draft: Option<Annotation>,
     active_text: Option<(f32, f32, String)>,
+    pending_high_surrogate: Option<u16>,
     drag: DragOp,
     // Pointer & UI chrome
-    cursor_x: i32,
-    cursor_y: i32,
     open_popup: OpenPopup,
     buttons: Vec<UiButton>,
     hover_action: Option<HitAction>,
@@ -220,6 +367,7 @@ impl Default for SnipSession {
             dim_hbm: HBITMAP::default(),
             back_hbm: HBITMAP::default(),
             comp_hbm: HBITMAP::default(),
+            comp_bits: std::ptr::null_mut(),
             comp_w: 0,
             comp_h: 0,
             comp_dirty: true,
@@ -228,7 +376,6 @@ impl Default for SnipSession {
             quick_markup: false,
             auto_save: false,
             save_dir: None,
-            active_monitor: VirtualRect::new(0, 0, 1920, 1080),
             active_work: VirtualRect::new(0, 0, 1920, 1080),
             dpi: 96,
             crop: None,
@@ -246,9 +393,8 @@ impl Default for SnipSession {
             text_pill_bg: true,
             draft: None,
             active_text: None,
+            pending_high_surrogate: None,
             drag: DragOp::None,
-            cursor_x: 0,
-            cursor_y: 0,
             open_popup: OpenPopup::None,
             buttons: Vec::new(),
             hover_action: None,
@@ -261,8 +407,27 @@ thread_local! {
     static SESSION: RefCell<SnipSession> = RefCell::new(SnipSession::default());
 }
 
+/// Lock-free check safe to call from WH_KEYBOARD_LL.
 pub fn is_active() -> bool {
-    SESSION.with(|s| !s.borrow().hwnd.0.is_null())
+    SNIP_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Forces foreground activation even when triggered via WH_KEYBOARD_LL PostMessageW.
+unsafe fn force_foreground(hwnd: HWND) {
+    let fg = GetForegroundWindow();
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.0.is_null() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(hwnd);
+    if attached {
+        let _ = AttachThreadInput(fg_tid, cur_tid, false);
+    }
 }
 
 pub fn start(hub_hwnd: HWND, opts: SnipLaunchOptions) {
@@ -273,9 +438,16 @@ pub fn start(hub_hwnd: HWND, opts: SnipLaunchOptions) {
         return;
     }
 
+    // Cancel any peer fullscreen overlay first so two WS_EX_TOPMOST overlays never stack.
+    crate::color_picker::cancel();
+    crate::text_extractor::cancel();
+    unsafe {
+        let _ = DwmFlush();
+    }
+
     ensure_overlay_class();
     let (cx, cy) = get_cursor_pos();
-    let (mon_bounds, mon_work) = get_monitor_bounds_at_point(cx, cy);
+    let (_mon_bounds, mon_work) = get_monitor_bounds_at_point(cx, cy);
     let dpi = point_dpi(cx, cy);
 
     let capture = match capture_virtual_screen() {
@@ -304,6 +476,7 @@ pub fn start(hub_hwnd: HWND, opts: SnipLaunchOptions) {
         st.dim_hbm = dim_hbm;
         st.back_hbm = back_hbm;
         st.comp_hbm = HBITMAP::default();
+        st.comp_bits = std::ptr::null_mut();
         st.comp_w = 0;
         st.comp_h = 0;
         st.comp_dirty = true;
@@ -311,12 +484,6 @@ pub fn start(hub_hwnd: HWND, opts: SnipLaunchOptions) {
         st.quick_markup = opts.quick_markup;
         st.auto_save = opts.auto_save;
         st.save_dir = opts.save_dir;
-        st.active_monitor = VirtualRect::new(
-            mon_bounds.x - vrect.x,
-            mon_bounds.y - vrect.y,
-            mon_bounds.width,
-            mon_bounds.height,
-        );
         st.active_work = VirtualRect::new(
             mon_work.x - vrect.x,
             mon_work.y - vrect.y,
@@ -332,9 +499,8 @@ pub fn start(hub_hwnd: HWND, opts: SnipLaunchOptions) {
         st.doc = MarkupDoc::new();
         st.draft = None;
         st.active_text = None;
+        st.pending_high_surrogate = None;
         st.drag = DragOp::None;
-        st.cursor_x = cx - vrect.x;
-        st.cursor_y = cy - vrect.y;
         st.open_popup = OpenPopup::None;
         st.buttons.clear();
         st.hover_action = None;
@@ -368,11 +534,13 @@ pub fn start(hub_hwnd: HWND, opts: SnipLaunchOptions) {
     SESSION.with(|s| {
         s.borrow_mut().hwnd = hwnd;
     });
+    SNIP_ACTIVE.store(true, Ordering::Release);
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        force_foreground(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
+        let _ = UpdateWindow(hwnd);
     }
 }
 
@@ -393,6 +561,11 @@ pub fn cleanup_all() {
 }
 
 pub fn self_test_gui_lifecycle() -> Result<String, String> {
+    let live_cap = capture_virtual_screen()?;
+    let lit = capture::sample_non_black_pixels(&live_cap);
+    if lit == 0 {
+        return Err("capture_virtual_screen returned all-black buffer".to_string());
+    }
     let full_w = 120;
     let full_h = 80;
     let full_bgra = vec![220u8; (full_w * full_h * 4) as usize];
@@ -445,7 +618,10 @@ pub fn self_test_gui_lifecycle() -> Result<String, String> {
     let dib = clipboard::build_cf_dib_payload(&rgba, full_w as u32, full_h as u32)?;
     let pin_msg = pin::self_test_pin_lifecycle()?;
     Ok(format!(
-        "Markup PNG={}B DIB={}B | {pin_msg}",
+        "LiveCapture {}x{} (lit_samples={}) | Markup PNG={}B DIB={}B | {pin_msg}",
+        live_cap.rect.width,
+        live_cap.rect.height,
+        lit,
         png.len(),
         dib.len()
     ))
@@ -497,6 +673,12 @@ fn create_session_bitmaps(cap: &ScreenCapture) -> Result<(HBITMAP, HBITMAP, HBIT
                 }
             };
         let back_hbm = CreateCompatibleBitmap(screen_dc, cap.rect.width, cap.rect.height);
+        if back_hbm.is_invalid() {
+            let _ = DeleteObject(orig_hbm);
+            let _ = DeleteObject(dim_hbm);
+            ReleaseDC(HWND::default(), screen_dc);
+            return Err("CreateCompatibleBitmap failed".to_string());
+        }
 
         let len = cap.bgra.len();
         std::ptr::copy_nonoverlapping(cap.bgra.as_ptr(), orig_bits, len);
@@ -514,6 +696,7 @@ fn create_session_bitmaps(cap: &ScreenCapture) -> Result<(HBITMAP, HBITMAP, HBIT
 }
 
 fn free_session_resources() {
+    SNIP_ACTIVE.store(false, Ordering::Release);
     let (orig, dim, back, comp) = SESSION.with(|s| {
         let mut st = s.borrow_mut();
         st.hwnd = HWND::default();
@@ -525,6 +708,7 @@ fn free_session_resources() {
         st.doc = MarkupDoc::new();
         st.draft = None;
         st.active_text = None;
+        st.pending_high_surrogate = None;
         st.drag = DragOp::None;
         st.buttons.clear();
         let orig = st.orig_hbm;
@@ -535,6 +719,7 @@ fn free_session_resources() {
         st.dim_hbm = HBITMAP::default();
         st.back_hbm = HBITMAP::default();
         st.comp_hbm = HBITMAP::default();
+        st.comp_bits = std::ptr::null_mut();
         st.comp_w = 0;
         st.comp_h = 0;
         (orig, dim, back, comp)
@@ -630,39 +815,28 @@ fn execute_finish(hwnd: HWND, mode: FinishMode) {
     };
 
     match mode {
-        FinishMode::Copy => match copy_rgba_to_clipboard(&rgba, w, h) {
-            Ok(()) => {
-                let mut sub = format!("{w} x {h} px na area de transferencia");
-                if auto_save {
-                    if let Ok(path) = save_png_quick(&rgba, w, h, save_dir.as_deref()) {
-                        let fname = path.file_name().unwrap_or_default().to_string_lossy();
-                        sub = format!("{w} x {h} px  |  Salvo: {fname}");
-                    }
+        FinishMode::Copy => {
+            dispatch_async_export_copy(rgba, w, h, auto_save, save_dir);
+        }
+        FinishMode::SaveQuick => {
+            dispatch_async_export_save_quick(rgba, w, h, save_dir);
+        }
+        FinishMode::SaveAs => {
+            if let Ok(mut g) = save_as_slot().lock() {
+                *g = Some(PendingSaveAs {
+                    rgba,
+                    width: w,
+                    height: h,
+                    save_dir,
+                });
+            }
+            let hub = HWND(HUB_HWND.load(Ordering::Relaxed) as *mut _);
+            if !hub.0.is_null() {
+                unsafe {
+                    let _ = PostMessageW(hub, WM_APP_SNIP_SAVE_AS, WPARAM(0), LPARAM(0));
                 }
-                show_osd_toast_styled("Captura copiada", &sub, ToastKind::Success);
             }
-            Err(e) => show_osd_toast_styled("Falha no Ctrl+C", &e, ToastKind::Error),
-        },
-        FinishMode::SaveQuick => match save_png_quick(&rgba, w, h, save_dir.as_deref()) {
-            Ok(path) => {
-                let _ = copy_rgba_to_clipboard(&rgba, w, h);
-                show_osd_toast_styled(
-                    "Captura salva e copiada",
-                    &path.file_name().unwrap_or_default().to_string_lossy(),
-                    ToastKind::Success,
-                );
-            }
-            Err(e) => show_osd_toast_styled("Falha ao salvar", &e, ToastKind::Error),
-        },
-        FinishMode::SaveAs => match save_png_dialog(HWND::default(), &rgba, w, h, save_dir.as_deref()) {
-            Ok(Some(path)) => show_osd_toast_styled(
-                "Captura salva",
-                &path.file_name().unwrap_or_default().to_string_lossy(),
-                ToastKind::Success,
-            ),
-            Ok(None) => {}
-            Err(e) => show_osd_toast_styled("Falha ao salvar", &e, ToastKind::Error),
-        },
+        }
         FinishMode::Pin => match pin::spawn_pin(rgba, w, h, abs_rect, save_dir) {
             Ok(_) => show_osd_toast_styled(
                 "Captura fixada na tela",
@@ -700,6 +874,7 @@ unsafe extern "system" fn overlay_wnd_proc(
     })) {
         Ok(r) => r,
         Err(p) => {
+            let _ = ReleaseCapture();
             log::log_caught_panic("snip::overlay_wnd_proc", p.as_ref());
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -758,21 +933,46 @@ unsafe fn overlay_wnd_proc_inner(
             LRESULT(1)
         }
         WM_CHAR => {
-            let ch = wparam.0 as u32;
+            let code_unit = (wparam.0 & 0xFFFF) as u16;
             let handled = SESSION.with(|s| {
                 let mut st = s.borrow_mut();
-                if let Some((_, _, ref mut text)) = st.active_text {
-                    if ch == 0x08 {
+                if st.active_text.is_none() {
+                    st.pending_high_surrogate = None;
+                    return false;
+                }
+                if code_unit == 0x08 {
+                    st.pending_high_surrogate = None;
+                    if let Some((_, _, ref mut text)) = st.active_text {
                         text.pop();
-                        return true;
                     }
-                    if ch == 0x0D || ch == 0x1B {
-                        return false;
-                    }
-                    if let Some(c) = char::from_u32(ch) {
-                        if !c.is_control() && text.chars().count() < 120 {
-                            text.push(c);
-                            return true;
+                    st.comp_dirty = true;
+                    return true;
+                }
+                if code_unit == 0x0D || code_unit == 0x1B {
+                    st.pending_high_surrogate = None;
+                    return false;
+                }
+                if (0xD800..=0xDBFF).contains(&code_unit) {
+                    st.pending_high_surrogate = Some(code_unit);
+                    return false;
+                }
+                let decoded = if (0xDC00..=0xDFFF).contains(&code_unit) {
+                    st.pending_high_surrogate
+                        .take()
+                        .and_then(|hi| char::decode_utf16([hi, code_unit]).next())
+                        .and_then(|r| r.ok())
+                } else {
+                    st.pending_high_surrogate = None;
+                    char::from_u32(code_unit as u32)
+                };
+                if let Some(c) = decoded {
+                    if !c.is_control() {
+                        if let Some((_, _, ref mut text)) = st.active_text {
+                            if text.chars().count() < 120 {
+                                text.push(c);
+                                st.comp_dirty = true;
+                                return true;
+                            }
                         }
                     }
                 }
@@ -783,21 +983,51 @@ unsafe fn overlay_wnd_proc_inner(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
+        WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_F4.0 {
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+            if alt {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
 
             let typing_text = SESSION.with(|s| s.borrow().active_text.is_some());
             if typing_text {
                 if vk == VK_ESCAPE.0 {
-                    SESSION.with(|s| s.borrow_mut().active_text = None);
+                    SESSION.with(|s| {
+                        let mut st = s.borrow_mut();
+                        st.active_text = None;
+                        st.pending_high_surrogate = None;
+                        st.comp_dirty = true;
+                    });
                     let _ = InvalidateRect(hwnd, None, false);
                 } else if vk == VK_RETURN.0 {
                     SESSION.with(|s| commit_active_text(&mut s.borrow_mut()));
                     let _ = InvalidateRect(hwnd, None, false);
-                } else if vk == VK_BACK.0 {
-                    // Handled via WM_CHAR
+                } else if ctrl && vk == b'V' as u16 {
+                    if let Some(pasted) = read_clipboard_text(120) {
+                        SESSION.with(|s| {
+                            let mut st = s.borrow_mut();
+                            if let Some((_, _, ref mut text)) = st.active_text {
+                                for c in pasted.chars() {
+                                    if !c.is_control() && text.chars().count() < 120 {
+                                        text.push(c);
+                                    }
+                                }
+                                st.comp_dirty = true;
+                            }
+                        });
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -822,6 +1052,13 @@ unsafe fn overlay_wnd_proc_inner(
 
             let phase = SESSION.with(|s| s.borrow().phase);
             if phase == OverlayPhase::Selecting {
+                if vk == VK_RETURN.0 || (ctrl && vk == b'C' as u16) {
+                    let has_crop = SESSION.with(|s| s.borrow().crop.is_some());
+                    if has_crop {
+                        execute_finish(hwnd, FinishMode::Copy);
+                    }
+                    return LRESULT(0);
+                }
                 if ctrl && vk == b'E' as u16 {
                     toggle_quick_markup_pref();
                     let _ = InvalidateRect(hwnd, None, false);
@@ -856,6 +1093,16 @@ unsafe fn overlay_wnd_proc_inner(
             }
             if ctrl && vk == b'P' as u16 {
                 execute_finish(hwnd, FinishMode::Pin);
+                return LRESULT(0);
+            }
+            if ctrl && shift && vk == b'Z' as u16 {
+                SESSION.with(|s| {
+                    let mut st = s.borrow_mut();
+                    if st.doc.redo() {
+                        st.comp_dirty = true;
+                    }
+                });
+                let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
             if ctrl && vk == b'Z' as u16 {
@@ -907,10 +1154,14 @@ unsafe fn overlay_wnd_proc_inner(
                 if let Some((tool, open_shapes)) = mapped {
                     SESSION.with(|s| {
                         let mut st = s.borrow_mut();
+                        let was_select = st.tool == MarkupTool::Select;
                         st.tool = tool;
                         st.shapes_tray_open = open_shapes;
                         if open_shapes {
                             st.last_shape_tool = tool;
+                        }
+                        if was_select != (tool == MarkupTool::Select) {
+                            st.comp_dirty = true;
                         }
                         st.open_popup = OpenPopup::None;
                     });
@@ -929,28 +1180,68 @@ unsafe fn overlay_wnd_proc_inner(
                     } else if delta < 0 && st.stroke_size_idx > 0 {
                         st.stroke_size_idx -= 1;
                     }
+                    if st.active_text.is_some() {
+                        st.comp_dirty = true;
+                    }
                 }
             });
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
-            let canceled_inner = SESSION.with(|s| {
+            let should_destroy = SESSION.with(|s| {
                 let mut st = s.borrow_mut();
+                if !matches!(st.drag, DragOp::None) {
+                    st.drag = DragOp::None;
+                    st.draft = None;
+                    st.freeform_raw.clear();
+                    st.comp_dirty = true;
+                    return false;
+                }
                 if st.open_popup != OpenPopup::None {
                     st.open_popup = OpenPopup::None;
-                    return true;
+                    return false;
                 }
                 if st.active_text.is_some() {
                     st.active_text = None;
-                    return true;
+                    st.pending_high_surrogate = None;
+                    st.comp_dirty = true;
+                    return false;
                 }
-                false
+                if st.phase == OverlayPhase::Editing {
+                    if st.doc.selected.is_some() {
+                        st.doc.selected = None;
+                        st.comp_dirty = true;
+                        return false;
+                    }
+                    // Never silently wipe existing markup on an accidental right-click!
+                    return st.doc.items.is_empty();
+                }
+                true
             });
-            if canceled_inner {
-                let _ = InvalidateRect(hwnd, None, false);
-            } else {
+            if should_destroy {
                 let _ = DestroyWindow(hwnd);
+            } else {
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let reset = SESSION.with(|s| {
+                let mut st = s.borrow_mut();
+                if !matches!(st.drag, DragOp::None) {
+                    st.drag = DragOp::None;
+                    st.draft = None;
+                    st.freeform_raw.clear();
+                    st.comp_dirty = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if reset {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -1079,13 +1370,14 @@ unsafe fn handle_left_down(hwnd: HWND, x: i32, y: i32) {
                 }
                 CaptureShape::FullScreen => {
                     let (mon, _) = get_monitor_bounds_at_point(vrect.x + x, vrect.y + y);
-                    let crop = VirtualRect::new(
-                        mon.x - vrect.x,
-                        mon.y - vrect.y,
-                        mon.width,
-                        mon.height,
-                    );
-                    finalize_selection(hwnd, crop, None);
+                    let left = (mon.x - vrect.x).clamp(0, vrect.width);
+                    let top = (mon.y - vrect.y).clamp(0, vrect.height);
+                    let right = (mon.right() - vrect.x).clamp(left, vrect.width);
+                    let bottom = (mon.bottom() - vrect.y).clamp(top, vrect.height);
+                    let crop = VirtualRect::new(left, top, right - left, bottom - top);
+                    if !crop.is_empty() {
+                        finalize_selection(hwnd, crop, None);
+                    }
                 }
             }
             let _ = InvalidateRect(hwnd, None, false);
@@ -1123,10 +1415,15 @@ unsafe fn handle_left_down(hwnd: HWND, x: i32, y: i32) {
                         }
                     }
                     MarkupTool::Eraser => {
-                        if st.doc.erase_at(lx, ly, 10.0) {
+                        let mut snapshotted = false;
+                        if st.doc.erase_segment(lx, ly, lx, ly, 10.0, &mut snapshotted) {
                             st.comp_dirty = true;
                         }
-                        st.drag = DragOp::Erasing;
+                        st.drag = DragOp::Erasing {
+                            last_x: lx,
+                            last_y: ly,
+                            snapshotted,
+                        };
                         return Some(true);
                     }
                     MarkupTool::StepBadge => {
@@ -1144,7 +1441,11 @@ unsafe fn handle_left_down(hwnd: HWND, x: i32, y: i32) {
                         return Some(false);
                     }
                     MarkupTool::Text => {
-                        st.active_text = Some((lx, ly, String::new()));
+                        let clamped_x = lx.clamp(4.0, (crop.width as f32 - 36.0).max(4.0));
+                        let clamped_y = ly.clamp(4.0, (crop.height as f32 - 28.0).max(4.0));
+                        st.active_text = Some((clamped_x, clamped_y, String::new()));
+                        st.pending_high_surrogate = None;
+                        st.comp_dirty = true;
                         return Some(false);
                     }
                     MarkupTool::Pen => {
@@ -1240,6 +1541,7 @@ unsafe fn handle_button_action(hwnd: HWND, action: HitAction, x: i32, y: i32) {
         }
         HitAction::LaunchColorPicker => {
             let _ = DestroyWindow(hwnd);
+            let _ = DwmFlush();
             let hub = HWND(HUB_HWND.load(Ordering::Relaxed) as *mut _);
             if !hub.0.is_null() {
                 let _ = PostMessageW(hub, WM_APP_SNIP_TO_COLOR, WPARAM(0), LPARAM(0));
@@ -1247,6 +1549,7 @@ unsafe fn handle_button_action(hwnd: HWND, action: HitAction, x: i32, y: i32) {
         }
         HitAction::LaunchOcr => {
             let _ = DestroyWindow(hwnd);
+            let _ = DwmFlush();
             let hub = HWND(HUB_HWND.load(Ordering::Relaxed) as *mut _);
             if !hub.0.is_null() {
                 let _ = PostMessageW(hub, WM_APP_SNIP_TO_OCR, WPARAM(0), LPARAM(0));
@@ -1307,27 +1610,10 @@ unsafe fn handle_button_action(hwnd: HWND, action: HitAction, x: i32, y: i32) {
             SESSION.with(|s| {
                 let mut st = s.borrow_mut();
                 commit_active_text(&mut st);
+                let was_select = st.tool == MarkupTool::Select;
                 st.tool = t;
-                if t.is_shape() {
-                    st.last_shape_tool = t;
-                    st.shapes_tray_open = true;
-                } else {
-                    st.shapes_tray_open = false;
-                }
-                st.open_popup = OpenPopup::None;
-            });
-            let _ = InvalidateRect(hwnd, None, false);
-        }
-        HitAction::ToggleShapesTray => {
-            SESSION.with(|s| {
-                let mut st = s.borrow_mut();
-                commit_active_text(&mut st);
-                if st.shapes_tray_open && st.tool.is_shape() {
-                    st.shapes_tray_open = false;
-                    st.tool = MarkupTool::Pen;
-                } else {
-                    st.shapes_tray_open = true;
-                    st.tool = st.last_shape_tool;
+                if was_select != (t == MarkupTool::Select) {
+                    st.comp_dirty = true;
                 }
                 st.open_popup = OpenPopup::None;
             });
@@ -1396,6 +1682,9 @@ unsafe fn handle_button_action(hwnd: HWND, action: HitAction, x: i32, y: i32) {
                 let mut st = s.borrow_mut();
                 if let Some((_, col)) = PALETTE_SWATCHES.get(idx) {
                     st.stroke_color = *col;
+                    if st.active_text.is_some() {
+                        st.comp_dirty = true;
+                    }
                 }
                 st.open_popup = OpenPopup::None;
             });
@@ -1406,6 +1695,9 @@ unsafe fn handle_button_action(hwnd: HWND, action: HitAction, x: i32, y: i32) {
                 let mut st = s.borrow_mut();
                 if idx < STROKE_SIZES.len() {
                     st.stroke_size_idx = idx;
+                    if st.active_text.is_some() {
+                        st.comp_dirty = true;
+                    }
                 }
             });
             let _ = InvalidateRect(hwnd, None, false);
@@ -1414,6 +1706,9 @@ unsafe fn handle_button_action(hwnd: HWND, action: HitAction, x: i32, y: i32) {
             SESSION.with(|s| {
                 let mut st = s.borrow_mut();
                 st.text_pill_bg = !st.text_pill_bg;
+                if st.active_text.is_some() {
+                    st.comp_dirty = true;
+                }
             });
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -1444,8 +1739,6 @@ unsafe fn handle_mouse_move(hwnd: HWND, x: i32, y: i32) {
     let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
     let needs_repaint = SESSION.with(|s| {
         let mut st = s.borrow_mut();
-        st.cursor_x = x;
-        st.cursor_y = y;
 
         // Update hover action when not dragging
         if matches!(st.drag, DragOp::None) {
@@ -1456,6 +1749,7 @@ unsafe fn handle_mouse_move(hwnd: HWND, x: i32, y: i32) {
                 .find(|b| pt_in_rect(b.rect, x, y))
                 .map(|b| (b.action, b.rect, b.tooltip));
             let prev_act = st.hover_action;
+            let prev_rect = st.hover_rect;
             match found {
                 Some((act, r, tip)) => {
                     st.hover_action = Some(act);
@@ -1490,18 +1784,15 @@ unsafe fn handle_mouse_move(hwnd: HWND, x: i32, y: i32) {
                                 st.hover_rect = None;
                                 st.hover_title.clear();
                             }
-                            return true;
                         }
                         CaptureShape::FullScreen => {
                             let (mon, _) = get_monitor_bounds_at_point(cap_rect.x + x, cap_rect.y + y);
-                            st.hover_rect = Some(VirtualRect::new(
-                                mon.x - cap_rect.x,
-                                mon.y - cap_rect.y,
-                                mon.width,
-                                mon.height,
-                            ));
+                            let l = (mon.x - cap_rect.x).clamp(0, cap_rect.width);
+                            let t = (mon.y - cap_rect.y).clamp(0, cap_rect.height);
+                            let r = (mon.right() - cap_rect.x).clamp(l, cap_rect.width);
+                            let b = (mon.bottom() - cap_rect.y).clamp(t, cap_rect.height);
+                            st.hover_rect = Some(VirtualRect::new(l, t, r - l, b - t));
                             st.hover_title = format!("Monitor {} x {}", mon.width, mon.height);
-                            return true;
                         }
                         _ => {
                             st.hover_rect = None;
@@ -1510,7 +1801,7 @@ unsafe fn handle_mouse_move(hwnd: HWND, x: i32, y: i32) {
                 }
             }
 
-            return prev_act != st.hover_action || st.phase == OverlayPhase::Selecting;
+            return prev_act != st.hover_action || prev_rect != st.hover_rect;
         }
 
         // Active drag operation
@@ -1548,35 +1839,40 @@ unsafe fn handle_mouse_move(hwnd: HWND, x: i32, y: i32) {
                 let mut t = orig.y;
                 let mut r = orig.right();
                 let mut b = orig.bottom();
-                const MIN_DIM: i32 = 24;
+                let min_w = 24.min(orig.width).max(1);
+                let min_h = 24.min(orig.height).max(1);
+                let max_l = (r - min_w).max(0);
+                let max_t = (b - min_h).max(0);
+                let min_r = (l + min_w).min(cap_bounds.width);
+                let min_b = (t + min_h).min(cap_bounds.height);
                 match handle {
                     ResizeHandle::TopLeft => {
-                        l = (orig.x + dx).clamp(0, r - MIN_DIM);
-                        t = (orig.y + dy).clamp(0, b - MIN_DIM);
+                        l = (orig.x + dx).clamp(0, max_l);
+                        t = (orig.y + dy).clamp(0, max_t);
                     }
                     ResizeHandle::Top => {
-                        t = (orig.y + dy).clamp(0, b - MIN_DIM);
+                        t = (orig.y + dy).clamp(0, max_t);
                     }
                     ResizeHandle::TopRight => {
-                        r = (orig.right() + dx).clamp(l + MIN_DIM, cap_bounds.width);
-                        t = (orig.y + dy).clamp(0, b - MIN_DIM);
+                        r = (orig.right() + dx).clamp(min_r, cap_bounds.width);
+                        t = (orig.y + dy).clamp(0, max_t);
                     }
                     ResizeHandle::Right => {
-                        r = (orig.right() + dx).clamp(l + MIN_DIM, cap_bounds.width);
+                        r = (orig.right() + dx).clamp(min_r, cap_bounds.width);
                     }
                     ResizeHandle::BottomRight => {
-                        r = (orig.right() + dx).clamp(l + MIN_DIM, cap_bounds.width);
-                        b = (orig.bottom() + dy).clamp(t + MIN_DIM, cap_bounds.height);
+                        r = (orig.right() + dx).clamp(min_r, cap_bounds.width);
+                        b = (orig.bottom() + dy).clamp(min_b, cap_bounds.height);
                     }
                     ResizeHandle::Bottom => {
-                        b = (orig.bottom() + dy).clamp(t + MIN_DIM, cap_bounds.height);
+                        b = (orig.bottom() + dy).clamp(min_b, cap_bounds.height);
                     }
                     ResizeHandle::BottomLeft => {
-                        l = (orig.x + dx).clamp(0, r - MIN_DIM);
-                        b = (orig.bottom() + dy).clamp(t + MIN_DIM, cap_bounds.height);
+                        l = (orig.x + dx).clamp(0, max_l);
+                        b = (orig.bottom() + dy).clamp(min_b, cap_bounds.height);
                     }
                     ResizeHandle::Left => {
-                        l = (orig.x + dx).clamp(0, r - MIN_DIM);
+                        l = (orig.x + dx).clamp(0, max_l);
                     }
                 }
                 let prev_crop = st.crop.unwrap_or(orig);
@@ -1672,15 +1968,23 @@ unsafe fn handle_mouse_move(hwnd: HWND, x: i32, y: i32) {
                     };
                 }
             }
-            DragOp::Erasing => {
+            DragOp::Erasing {
+                last_x,
+                last_y,
+                mut snapshotted,
+            } => {
                 if let Some(crop) = st.crop {
                     let lx = (x - crop.x) as f32;
                     let ly = (y - crop.y) as f32;
-                    if st.doc.erase_at(lx, ly, 10.0) {
+                    if st.doc.erase_segment(last_x, last_y, lx, ly, 10.0, &mut snapshotted) {
                         st.comp_dirty = true;
                     }
+                    st.drag = DragOp::Erasing {
+                        last_x: lx,
+                        last_y: ly,
+                        snapshotted,
+                    };
                 }
-                st.drag = DragOp::Erasing;
             }
             DragOp::None => {}
         }
@@ -1693,7 +1997,6 @@ unsafe fn handle_mouse_move(hwnd: HWND, x: i32, y: i32) {
 }
 
 unsafe fn handle_left_up(hwnd: HWND, x: i32, y: i32) {
-    let _ = ReleaseCapture();
     let finish_sel = SESSION.with(|s| {
         let mut st = s.borrow_mut();
         let drag = std::mem::replace(&mut st.drag, DragOp::None);
@@ -1767,6 +2070,7 @@ unsafe fn handle_left_up(hwnd: HWND, x: i32, y: i32) {
         }
     });
 
+    let _ = ReleaseCapture();
     if let Some((crop, freeform)) = finish_sel {
         finalize_selection(hwnd, crop, freeform);
     } else {
@@ -1787,8 +2091,7 @@ unsafe fn finalize_selection(hwnd: HWND, crop: VirtualRect, freeform: Option<Vec
             if let Some(cap_rect) = st.capture.as_ref().map(|c| c.rect) {
                 let vx = cap_rect.x + crop.x + crop.width / 2;
                 let vy = cap_rect.y + crop.y + crop.height / 2;
-                let (mb, mw) = get_monitor_bounds_at_point(vx, vy);
-                st.active_monitor = VirtualRect::new(mb.x - cap_rect.x, mb.y - cap_rect.y, mb.width, mb.height);
+                let (_mb, mw) = get_monitor_bounds_at_point(vx, vy);
                 st.active_work = VirtualRect::new(mw.x - cap_rect.x, mw.y - cap_rect.y, mw.width, mw.height);
                 st.dpi = point_dpi(vx, vy);
             }
@@ -1850,17 +2153,29 @@ unsafe fn refresh_composition_bitmap(st: &mut SnipSession, screen_dc: HDC) {
         return;
     };
 
-    if !st.comp_hbm.is_invalid() {
-        let _ = DeleteObject(st.comp_hbm);
-        st.comp_hbm = HBITMAP::default();
+    // Reuse existing DIBSection when crop dimensions match (zero per-mousemove GDI churn!)
+    let need_alloc =
+        st.comp_hbm.is_invalid() || st.comp_bits.is_null() || st.comp_w != crop.width || st.comp_h != crop.height;
+    if need_alloc {
+        if !st.comp_hbm.is_invalid() {
+            let _ = DeleteObject(st.comp_hbm);
+            st.comp_hbm = HBITMAP::default();
+            st.comp_bits = std::ptr::null_mut();
+        }
+        let Ok((hbm, bits)) = create_top_down_dib(screen_dc, crop.width, crop.height) else {
+            return;
+        };
+        st.comp_hbm = hbm;
+        st.comp_bits = bits;
+        st.comp_w = crop.width;
+        st.comp_h = crop.height;
     }
 
-    let Ok((hbm, bits)) = create_top_down_dib(screen_dc, crop.width, crop.height) else {
-        return;
-    };
-
     // Blend over dimmed backdrop where freeform mask has alpha < 255 so cutout looks crisp
-    let dst = std::slice::from_raw_parts_mut(bits, (crop.width as usize) * (crop.height as usize) * 4);
+    let dst = std::slice::from_raw_parts_mut(
+        st.comp_bits,
+        (crop.width as usize) * (crop.height as usize) * 4,
+    );
     let src_stride = (cap.rect.width as usize) * 4;
     for row in 0..crop.height as usize {
         for col in 0..crop.width as usize {
@@ -1885,9 +2200,6 @@ unsafe fn refresh_composition_bitmap(st: &mut SnipSession, screen_dc: HDC) {
         }
     }
 
-    st.comp_hbm = hbm;
-    st.comp_w = crop.width;
-    st.comp_h = crop.height;
     st.comp_dirty = false;
 }
 
@@ -1927,6 +2239,7 @@ unsafe fn paint_overlay(hwnd: HWND) {
 
         // 1. Fill full virtual desktop with dimmed capture
         let _ = BitBlt(back_dc, 0, 0, vw, vh, src_dc, 0, 0, SRCCOPY);
+        let _ = SetBkMode(back_dc, TRANSPARENT);
 
         // 2. Cutout bright selection or composed markup bitmap
         match st.phase {
@@ -1935,8 +2248,8 @@ unsafe fn paint_overlay(hwnd: HWND) {
                 if let Some(r) = active_box {
                     SelectObject(src_dc, st.orig_hbm);
                     let _ = BitBlt(back_dc, r.x, r.y, r.width, r.height, src_dc, r.x, r.y, SRCCOPY);
-                    draw_selection_border(back_dc, r, false, st.dpi);
-                    draw_dim_badge(back_dc, r, &st.hover_title, st.dpi);
+                    draw_selection_border(back_dc, r, false, vw, vh, st.dpi);
+                    draw_dim_badge(back_dc, r, &st.hover_title, st.active_work, st.dpi);
                 }
                 if !st.freeform_raw.is_empty() {
                     draw_freeform_lasso(back_dc, &st.freeform_raw);
@@ -1951,14 +2264,13 @@ unsafe fn paint_overlay(hwnd: HWND) {
                         SelectObject(src_dc, st.orig_hbm);
                         let _ = BitBlt(back_dc, r.x, r.y, r.width, r.height, src_dc, r.x, r.y, SRCCOPY);
                     }
-                    draw_selection_border(back_dc, r, true, st.dpi);
+                    draw_selection_border(back_dc, r, true, vw, vh, st.dpi);
                 }
             }
         }
 
         // 3. Rebuild interactive button hit-boxes & paint floating toolbars
         st.buttons.clear();
-        let _ = SetBkMode(back_dc, TRANSPARENT);
         match st.phase {
             OverlayPhase::Selecting => {
                 paint_top_capture_bar(back_dc, &mut st);
@@ -1991,13 +2303,25 @@ unsafe fn paint_overlay(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-unsafe fn draw_selection_border(hdc: HDC, r: VirtualRect, editing: bool, dpi: u32) {
+unsafe fn draw_selection_border(
+    hdc: HDC,
+    r: VirtualRect,
+    editing: bool,
+    vw: i32,
+    vh: i32,
+    dpi: u32,
+) {
     let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
     if editing {
-        // Dashed white outline + solid white L-corner brackets and edge midpoint bars (Win11 zip2 style)
         let pen = CreatePen(PS_DOT, 1, rgb(245, 248, 255));
         let old_p = SelectObject(hdc, pen);
-        let _ = Rectangle(hdc, r.x - 1, r.y - 1, r.right() + 1, r.bottom() + 1);
+        let _ = Rectangle(
+            hdc,
+            (r.x - 1).max(0),
+            (r.y - 1).max(0),
+            (r.right() + 1).min(vw),
+            (r.bottom() + 1).min(vh),
+        );
         SelectObject(hdc, old_p);
         let _ = DeleteObject(pen);
 
@@ -2008,11 +2332,11 @@ unsafe fn draw_selection_border(hdc: HDC, r: VirtualRect, editing: bool, dpi: u3
             let rc = RECT { left, top, right, bottom };
             let _ = FillRect(hdc, &rc, white_brush);
         };
-        let l = r.x - thick;
-        let t = r.y - thick;
-        let rr = r.right() + thick;
-        let bb = r.bottom() + thick;
-        // 4 L-brackets
+        // Inset handles inside crop edges when selection touches screen boundary (e.g. FullScreen)
+        let l = (r.x - thick).max(0);
+        let t = (r.y - thick).max(0);
+        let rr = (r.right() + thick).min(vw);
+        let bb = (r.bottom() + thick).min(vh);
         fill_bar(l, t, l + arm, t + thick);
         fill_bar(l, t, l + thick, t + arm);
         fill_bar(rr - arm, t, rr, t + thick);
@@ -2021,7 +2345,6 @@ unsafe fn draw_selection_border(hdc: HDC, r: VirtualRect, editing: bool, dpi: u3
         fill_bar(l, bb - arm, l + thick, bb);
         fill_bar(rr - arm, bb - thick, rr, bb);
         fill_bar(rr - thick, bb - arm, rr, bb);
-        // 4 midpoint edge bars
         let mid_x = r.x + r.width / 2;
         let mid_y = r.y + r.height / 2;
         let half_bar = scale_px(11, dpi).min(r.width / 5).max(5);
@@ -2032,16 +2355,28 @@ unsafe fn draw_selection_border(hdc: HDC, r: VirtualRect, editing: bool, dpi: u3
         fill_bar(rr - thick, mid_y - half_v, rr, mid_y + half_v);
         let _ = DeleteObject(white_brush);
     } else {
-        let pen = CreatePen(PS_SOLID, 2, rgb(56, 189, 248));
+        let pen = CreatePen(PS_SOLID, 2, theme::ACCENT_GOLD);
         let old_p = SelectObject(hdc, pen);
-        let _ = Rectangle(hdc, r.x - 1, r.y - 1, r.right() + 1, r.bottom() + 1);
+        let _ = Rectangle(
+            hdc,
+            (r.x - 1).max(0),
+            (r.y - 1).max(0),
+            (r.right() + 1).min(vw),
+            (r.bottom() + 1).min(vh),
+        );
         SelectObject(hdc, old_p);
         let _ = DeleteObject(pen);
     }
     SelectObject(hdc, old_b);
 }
 
-unsafe fn draw_dim_badge(hdc: HDC, r: VirtualRect, extra_title: &str, dpi: u32) {
+unsafe fn draw_dim_badge(
+    hdc: HDC,
+    r: VirtualRect,
+    extra_title: &str,
+    work: VirtualRect,
+    dpi: u32,
+) {
     let label = if extra_title.is_empty() {
         format!("{} x {} px", r.width, r.height)
     } else {
@@ -2049,19 +2384,20 @@ unsafe fn draw_dim_badge(hdc: HDC, r: VirtualRect, extra_title: &str, dpi: u32) 
         format!("{short}  ({} x {})", r.width, r.height)
     };
     let h = scale_px(24, dpi);
-    let w = (scale_px(label.chars().count() as i32 * 7 + 20, dpi)).clamp(scale_px(88, dpi), scale_px(320, dpi));
-    let bx = r.x;
-    let by = if r.y - h - 6 >= 4 { r.y - h - 6 } else { r.y + 6 };
+    let w = (scale_px(label.chars().count() as i32 * 7 + 20, dpi))
+        .clamp(scale_px(88, dpi), scale_px(320, dpi));
+    let desired_y = if r.y - h - 6 >= work.y + 4 { r.y - h - 6 } else { r.y + 6 };
+    let (bx, by) = work.clamp_rect(r.x, desired_y, w, h);
     let rc = RECT {
         left: bx,
         top: by,
         right: bx + w,
         bottom: by + h,
     };
-    draw_rounded_box(hdc, rc, scale_px(8, dpi), rgb(11, 14, 24), rgb(56, 189, 248));
+    draw_rounded_box(hdc, rc, scale_px(8, dpi), theme::BG_SURFACE, theme::ACCENT_GOLD);
     let font = create_ui_font(scale_px(12, dpi), WEIGHT_SEMIBOLD);
     let old_f = SelectObject(hdc, font);
-    SetTextColor(hdc, theme::INK_PRIMARY);
+    SetTextColor(hdc, theme::ACCENT_GOLD);
     let mut tr = rc;
     draw_text_str(hdc, &label, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(hdc, old_f);
@@ -2072,11 +2408,14 @@ unsafe fn draw_freeform_lasso(hdc: HDC, pts: &[Pt]) {
     if pts.len() < 2 {
         return;
     }
-    let pen = CreatePen(PS_SOLID, 2, rgb(56, 189, 248));
+    let pen = CreatePen(PS_SOLID, 2, theme::ACCENT_GOLD);
     let old_p = SelectObject(hdc, pen);
     let _ = MoveToEx(hdc, pts[0].x.round() as i32, pts[0].y.round() as i32, None);
     for p in &pts[1..] {
         let _ = LineTo(hdc, p.x.round() as i32, p.y.round() as i32);
+    }
+    if pts.len() >= 3 {
+        let _ = LineTo(hdc, pts[0].x.round() as i32, pts[0].y.round() as i32);
     }
     SelectObject(hdc, old_p);
     let _ = DeleteObject(pen);
@@ -2091,10 +2430,11 @@ unsafe fn paint_top_capture_bar(hdc: HDC, st: &mut SnipSession) {
     let btn_s = scale_px(36, dpi);
     let gap = scale_px(6, dpi);
     let pad = scale_px(8, dpi);
-    let shape_w = scale_px(50, dpi);
+    let shape_w = scale_px(124, dpi);
+    let markup_w = scale_px(154, dpi);
     let sep_w = scale_px(9, dpi);
 
-    let total_w = pad * 2 + shape_w + gap + btn_s * 3 + gap * 2 + sep_w + btn_s;
+    let total_w = pad * 2 + shape_w + gap + markup_w + gap + btn_s * 2 + gap + sep_w + btn_s;
     let total_h = btn_s + pad * 2;
     let bx = st.active_work.x + (st.active_work.width - total_w) / 2;
     let by = st.active_work.y + scale_px(14, dpi);
@@ -2110,7 +2450,7 @@ unsafe fn paint_top_capture_bar(hdc: HDC, st: &mut SnipSession) {
     let mut cur_x = bx + pad;
     let y0 = by + pad;
 
-    // 1. Capture Shape dropdown button
+    // 1. Capture Shape dropdown pill (icon + active mode label + caret)
     let rc_shape = RECT {
         left: cur_x,
         top: y0,
@@ -2122,15 +2462,27 @@ unsafe fn paint_top_capture_bar(hdc: HDC, st: &mut SnipSession) {
     draw_capture_shape_icon(
         hdc,
         RECT {
-            left: rc_shape.left + scale_px(4, dpi),
+            left: rc_shape.left + scale_px(6, dpi),
             top: rc_shape.top,
-            right: rc_shape.right - scale_px(12, dpi),
+            right: rc_shape.left + scale_px(30, dpi),
             bottom: rc_shape.bottom,
         },
         st.shape,
         theme::INK_PRIMARY,
         dpi,
     );
+    let font_lbl = create_ui_font(scale_px(12, dpi), WEIGHT_SEMIBOLD);
+    let old_f = SelectObject(hdc, font_lbl);
+    SetTextColor(hdc, theme::INK_PRIMARY);
+    let mut shape_txt = RECT {
+        left: rc_shape.left + scale_px(32, dpi),
+        top: rc_shape.top,
+        right: rc_shape.right - scale_px(18, dpi),
+        bottom: rc_shape.bottom,
+    };
+    draw_text_str(hdc, st.shape.label(), &mut shape_txt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, old_f);
+    let _ = DeleteObject(font_lbl);
     draw_down_caret(hdc, rc_shape.right - scale_px(10, dpi), (rc_shape.top + rc_shape.bottom) / 2, theme::INK_SECONDARY, dpi);
     st.buttons.push(UiButton {
         rect: rc_shape,
@@ -2139,29 +2491,62 @@ unsafe fn paint_top_capture_bar(hdc: HDC, st: &mut SnipSession) {
     });
     cur_x += shape_w + gap;
 
-    // 2. Marcação rápida (Ctrl + E) toggle
+    // 2. Marcação rápida (Ctrl + E) toggle pill (crystal-clear ON/OFF visual state)
     let rc_markup = RECT {
         left: cur_x,
         top: y0,
-        right: cur_x + btn_s,
+        right: cur_x + markup_w,
         bottom: y0 + btn_s,
     };
-    paint_icon_button_bg(
+    if st.quick_markup {
+        let fill = if st.hover_action == Some(HitAction::ToggleQuickMarkup) {
+            rgb(252, 211, 77)
+        } else {
+            theme::ACCENT_GOLD
+        };
+        draw_rounded_box(hdc, rc_markup, scale_px(8, dpi), fill, fill);
+    } else {
+        let bg = if st.hover_action == Some(HitAction::ToggleQuickMarkup) {
+            rgb(32, 38, 62)
+        } else {
+            rgb(22, 26, 44)
+        };
+        draw_rounded_box(hdc, rc_markup, scale_px(8, dpi), bg, rgb(58, 68, 102));
+    }
+    let markup_ink = if st.quick_markup { theme::INK_ON_ACCENT } else { theme::INK_PRIMARY };
+    draw_quick_markup_icon(
         hdc,
-        rc_markup,
-        st.quick_markup,
-        st.hover_action == Some(HitAction::ToggleQuickMarkup),
-        true,
+        RECT {
+            left: rc_markup.left + scale_px(6, dpi),
+            top: rc_markup.top,
+            right: rc_markup.left + scale_px(30, dpi),
+            bottom: rc_markup.bottom,
+        },
+        markup_ink,
         dpi,
     );
-    let markup_ink = if st.quick_markup { rgb(8, 12, 20) } else { theme::INK_PRIMARY };
-    draw_quick_markup_icon(hdc, rc_markup, markup_ink, dpi);
+    let font_m = create_ui_font(scale_px(12, dpi), if st.quick_markup { WEIGHT_BOLD } else { WEIGHT_SEMIBOLD });
+    let old_fm = SelectObject(hdc, font_m);
+    SetTextColor(hdc, markup_ink);
+    let mut m_txt = RECT {
+        left: rc_markup.left + scale_px(32, dpi),
+        top: rc_markup.top,
+        right: rc_markup.right - scale_px(6, dpi),
+        bottom: rc_markup.bottom,
+    };
+    draw_text_str(hdc, "Marcacao rapida", &mut m_txt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, old_fm);
+    let _ = DeleteObject(font_m);
     st.buttons.push(UiButton {
         rect: rc_markup,
         action: HitAction::ToggleQuickMarkup,
-        tooltip: "Marcacao rapida (Ctrl + E)",
+        tooltip: if st.quick_markup {
+            "LIGADO: abre editor com formas/setas/caneta (Ctrl+E)"
+        } else {
+            "DESLIGADO: Print rapido copia direto pro Ctrl+C (Ctrl+E)"
+        },
     });
-    cur_x += btn_s + gap;
+    cur_x += markup_w + gap;
 
     // 3. Seletor de cores (native runa-toys ColorPicker!)
     let rc_color = RECT {
@@ -2234,6 +2619,34 @@ unsafe fn paint_top_capture_bar(hdc: HDC, st: &mut SnipSession) {
         action: HitAction::CloseOverlay,
         tooltip: "Fechar (Esc)",
     });
+
+    // Subtle 1-line mode hint below top bar when idle (disappears during drag or popup)
+    if st.open_popup == OpenPopup::None && matches!(st.drag, DragOp::None) && st.hover_tooltip.is_none() {
+        let hint = if st.quick_markup {
+            "Marcacao rapida ATIVA  |  Arraste para abrir caneta, circulo, seta, texto, blur e pin"
+        } else {
+            "Print rapido  |  Arraste e solte para copiar direto (Ctrl+C)  |  Ctrl+E para editar"
+        };
+        let hw = scale_px(510, dpi).min(st.active_work.width - 24);
+        let hh = scale_px(24, dpi);
+        let hx = st.active_work.x + (st.active_work.width - hw) / 2;
+        let hy = bar_rc.bottom + scale_px(6, dpi);
+        let hrc = RECT { left: hx, top: hy, right: hx + hw, bottom: hy + hh };
+        draw_rounded_box(
+            hdc,
+            hrc,
+            scale_px(8, dpi),
+            rgb(13, 16, 28),
+            if st.quick_markup { theme::ACCENT_GOLD } else { rgb(46, 55, 89) },
+        );
+        let hf = create_ui_font(scale_px(11, dpi), WEIGHT_SEMIBOLD);
+        let old_hf = SelectObject(hdc, hf);
+        SetTextColor(hdc, if st.quick_markup { theme::ACCENT_GOLD } else { theme::INK_SECONDARY });
+        let mut tr = hrc;
+        draw_text_str(hdc, hint, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, old_hf);
+        let _ = DeleteObject(hf);
+    }
 }
 
 unsafe fn paint_shape_dropdown(hdc: HDC, st: &mut SnipSession) {
@@ -2259,11 +2672,15 @@ unsafe fn paint_shape_dropdown(hdc: HDC, st: &mut SnipSession) {
         CaptureShape::FullScreen,
         CaptureShape::Freeform,
     ];
+    let drop_h = pad * 2 + item_h * (modes.len() as i32);
+    let (dx, dy) = st
+        .active_work
+        .clamp_rect(anchor.left, anchor.bottom + scale_px(6, dpi), drop_w, drop_h);
     let drop_rc = RECT {
-        left: anchor.left,
-        top: anchor.bottom + scale_px(6, dpi),
-        right: anchor.left + drop_w,
-        bottom: anchor.bottom + scale_px(6, dpi) + pad * 2 + item_h * (modes.len() as i32),
+        left: dx,
+        top: dy,
+        right: dx + drop_w,
+        bottom: dy + drop_h,
     };
     draw_rounded_box(hdc, drop_rc, scale_px(12, dpi), rgb(20, 24, 38), rgb(58, 68, 102));
 
@@ -2291,7 +2708,7 @@ unsafe fn paint_shape_dropdown(hdc: HDC, st: &mut SnipSession) {
                 right: rc.left + scale_px(6, dpi),
                 bottom: rc.bottom - scale_px(7, dpi),
             };
-            let br = CreateSolidBrush(rgb(56, 189, 248));
+            let br = CreateSolidBrush(theme::ACCENT_GOLD);
             let _ = FillRect(hdc, &pill, br);
             let _ = DeleteObject(br);
         }
@@ -2330,27 +2747,27 @@ fn register_resize_handle_hitboxes(st: &mut SnipSession) {
     let Some(r) = st.crop else {
         return;
     };
-    let hs = scale_px(12, st.dpi);
+    // Bias handles outward (-3px inward, +14px outward) so small crops stay drawable inside!
+    let out = scale_px(14, st.dpi);
+    let inn = scale_px(3, st.dpi).min(r.width / 6).min(r.height / 6);
+    let span_x = scale_px(10, st.dpi).min(r.width / 4).max(4);
+    let span_y = scale_px(10, st.dpi).min(r.height / 4).max(4);
     let mx = r.x + r.width / 2;
     let my = r.y + r.height / 2;
+
     let handles = [
-        (ResizeHandle::TopLeft, r.x, r.y),
-        (ResizeHandle::Top, mx, r.y),
-        (ResizeHandle::TopRight, r.right(), r.y),
-        (ResizeHandle::Right, r.right(), my),
-        (ResizeHandle::BottomRight, r.right(), r.bottom()),
-        (ResizeHandle::Bottom, mx, r.bottom()),
-        (ResizeHandle::BottomLeft, r.x, r.bottom()),
-        (ResizeHandle::Left, r.x, my),
+        (ResizeHandle::TopLeft, RECT { left: r.x - out, top: r.y - out, right: r.x + inn, bottom: r.y + inn }),
+        (ResizeHandle::Top, RECT { left: mx - span_x, top: r.y - out, right: mx + span_x, bottom: r.y + inn }),
+        (ResizeHandle::TopRight, RECT { left: r.right() - inn, top: r.y - out, right: r.right() + out, bottom: r.y + inn }),
+        (ResizeHandle::Right, RECT { left: r.right() - inn, top: my - span_y, right: r.right() + out, bottom: my + span_y }),
+        (ResizeHandle::BottomRight, RECT { left: r.right() - inn, top: r.bottom() - inn, right: r.right() + out, bottom: r.bottom() + out }),
+        (ResizeHandle::Bottom, RECT { left: mx - span_x, top: r.bottom() - inn, right: mx + span_x, bottom: r.bottom() + out }),
+        (ResizeHandle::BottomLeft, RECT { left: r.x - out, top: r.bottom() - inn, right: r.x + inn, bottom: r.bottom() + out }),
+        (ResizeHandle::Left, RECT { left: r.x - out, top: my - span_y, right: r.x + inn, bottom: my + span_y }),
     ];
-    for (h, cx, cy) in handles {
+    for (h, rect) in handles {
         st.buttons.push(UiButton {
-            rect: RECT {
-                left: cx - hs,
-                top: cy - hs,
-                right: cx + hs,
-                bottom: cy + hs,
-            },
+            rect,
             action: HitAction::Resize(h),
             tooltip: "",
         });
@@ -2362,31 +2779,28 @@ unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
         return;
     };
     let dpi = st.dpi;
-    let btn_s = scale_px(34, dpi);
+    let btn_s = scale_px(32, dpi);
     let gap = scale_px(4, dpi);
     let pad = scale_px(7, dpi);
     let sep_w = scale_px(9, dpi);
-    let cap_main_w = scale_px(78, dpi);
-    let cap_drop_w = scale_px(24, dpi);
+    let cap_main_w = scale_px(72, dpi);
+    let cap_drop_w = scale_px(22, dpi);
 
-    // Row 1 items: [Capturar][v] | Save OCR Pin | Select Pen Highlight Eraser Shapes Text Step Blur | Undo Redo | Discard
+    // Row 1 items (ALL tools directly visible on 1 click — zero hidden shapes!):
+    // [Copiar][v] | Save OCR Pin | Select Pen Highlight Rect Ellipse Arrow Line Text Step Blur Eraser | Undo Redo | Discard
     let row1_w = pad * 2
         + cap_main_w
         + cap_drop_w
         + gap
         + (btn_s + gap) * 3
         + sep_w
-        + (btn_s + gap) * 8
+        + (btn_s + gap) * 11
         + sep_w
         + (btn_s + gap) * 2
         + sep_w
         + btn_s;
     let row1_h = btn_s + pad * 2;
-    let show_row2 = st.shapes_tray_open
-        || matches!(
-            st.tool,
-            MarkupTool::Pen | MarkupTool::Highlighter | MarkupTool::Text | MarkupTool::StepBadge
-        );
+    let show_row2 = !matches!(st.tool, MarkupTool::Select | MarkupTool::Eraser | MarkupTool::Blur);
     let row2_h = if show_row2 { btn_s + pad * 2 } else { 0 };
     let stack_h = row1_h + if show_row2 { scale_px(6, dpi) + row2_h } else { 0 };
 
@@ -2413,7 +2827,7 @@ unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
     let mut cx = bx + pad;
     let y0 = by + pad;
 
-    // 1. Primary split button: [ Capturar ][ v ]
+    // 1. Primary split button: [ Copiar ][ v ]
     let rc_cap = RECT {
         left: cx,
         top: y0,
@@ -2421,16 +2835,16 @@ unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
         bottom: y0 + btn_s,
     };
     let cap_bg = if st.hover_action == Some(HitAction::CapturePrimary) {
-        rgb(96, 206, 255)
+        rgb(252, 211, 77)
     } else {
-        rgb(56, 189, 248)
+        theme::ACCENT_GOLD
     };
     draw_rounded_box(hdc, rc_cap, scale_px(8, dpi), cap_bg, cap_bg);
     let font = create_ui_font(scale_px(13, dpi), WEIGHT_BOLD);
     let old_f = SelectObject(hdc, font);
-    SetTextColor(hdc, rgb(8, 12, 22));
+    SetTextColor(hdc, theme::INK_ON_ACCENT);
     let mut cap_txt = rc_cap;
-    draw_text_str(hdc, "Capturar", &mut cap_txt, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    draw_text_str(hdc, "Copiar", &mut cap_txt, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(hdc, old_f);
     let _ = DeleteObject(font);
     st.buttons.push(UiButton {
@@ -2449,16 +2863,16 @@ unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
     let cap_drop_bg = if st.open_popup == OpenPopup::CaptureAction
         || st.hover_action == Some(HitAction::CaptureMenu)
     {
-        rgb(96, 206, 255)
+        rgb(252, 211, 77)
     } else {
-        rgb(42, 166, 224)
+        theme::ACCENT_AMBER
     };
     draw_rounded_box(hdc, rc_cap_drop, scale_px(8, dpi), cap_drop_bg, cap_drop_bg);
-    draw_down_caret(hdc, (rc_cap_drop.left + rc_cap_drop.right) / 2, (rc_cap_drop.top + rc_cap_drop.bottom) / 2, rgb(8, 12, 22), dpi);
+    draw_down_caret(hdc, (rc_cap_drop.left + rc_cap_drop.right) / 2, (rc_cap_drop.top + rc_cap_drop.bottom) / 2, theme::INK_ON_ACCENT, dpi);
     st.buttons.push(UiButton {
         rect: rc_cap_drop,
         action: HitAction::CaptureMenu,
-        tooltip: "Mais acoes de captura",
+        tooltip: "Mais acoes: Copiar, Salvar, Salvar como, Pin",
     });
     cx += cap_drop_w + gap;
 
@@ -2483,17 +2897,20 @@ unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
     draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
     cx += sep_w;
 
-    // 3. Drawing tools
+    // 3. Direct drawing & shapes tools (ALL immediately visible — Retangulo, Circulo, Seta, Linha!)
     let active_stroke_col = rgb(st.stroke_color.r, st.stroke_color.g, st.stroke_color.b);
-    let tools: [(HitAction, bool, &'static str, u8); 8] = [
+    let tools: [(HitAction, bool, &'static str, u8); 11] = [
         (HitAction::Tool(MarkupTool::Select), st.tool == MarkupTool::Select, "Selecionar / Mover objeto (V)", 0),
-        (HitAction::Tool(MarkupTool::Pen), st.tool == MarkupTool::Pen, "Caneta esferografica (P)", 1),
+        (HitAction::Tool(MarkupTool::Pen), st.tool == MarkupTool::Pen, "Caneta / Lapis (P)", 1),
         (HitAction::Tool(MarkupTool::Highlighter), st.tool == MarkupTool::Highlighter, "Marca-texto (H)", 2),
-        (HitAction::Tool(MarkupTool::Eraser), st.tool == MarkupTool::Eraser, "Borracha vetorial (E)", 3),
-        (HitAction::ToggleShapesTray, st.shapes_tray_open || st.tool.is_shape(), "Formas: Retangulo, Circulo, Linha, Seta", 4),
-        (HitAction::Tool(MarkupTool::Text), st.tool == MarkupTool::Text, "Texto (T)", 5),
-        (HitAction::Tool(MarkupTool::StepBadge), st.tool == MarkupTool::StepBadge, "Passos numerados 1-2-3 (N)", 6),
-        (HitAction::Tool(MarkupTool::Blur), st.tool == MarkupTool::Blur, "Censurar / Pixelar (B)", 7),
+        (HitAction::Tool(MarkupTool::Rect), st.tool == MarkupTool::Rect, "Retangulo (R)", 3),
+        (HitAction::Tool(MarkupTool::Ellipse), st.tool == MarkupTool::Ellipse, "Circulo / Elipse (O)", 4),
+        (HitAction::Tool(MarkupTool::Arrow), st.tool == MarkupTool::Arrow, "Seta (A)", 5),
+        (HitAction::Tool(MarkupTool::Line), st.tool == MarkupTool::Line, "Linha reta (L)", 6),
+        (HitAction::Tool(MarkupTool::Text), st.tool == MarkupTool::Text, "Texto (T)", 7),
+        (HitAction::Tool(MarkupTool::StepBadge), st.tool == MarkupTool::StepBadge, "Passos numerados 1-2-3 (N)", 8),
+        (HitAction::Tool(MarkupTool::Blur), st.tool == MarkupTool::Blur, "Censurar / Pixelar (B)", 9),
+        (HitAction::Tool(MarkupTool::Eraser), st.tool == MarkupTool::Eraser, "Borracha vetorial (E)", 10),
     ];
     for (act, active, tip, kind) in tools {
         let rc = RECT { left: cx, top: y0, right: cx + btn_s, bottom: y0 + btn_s };
@@ -2502,11 +2919,14 @@ unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
             0 => draw_select_cursor_icon(hdc, rc, theme::INK_PRIMARY, dpi),
             1 => draw_pen_icon(hdc, rc, active_stroke_col, dpi),
             2 => draw_highlighter_icon(hdc, rc, rgb(251, 191, 36), dpi),
-            3 => draw_eraser_icon(hdc, rc, theme::INK_PRIMARY, dpi),
-            4 => draw_shapes_group_icon(hdc, rc, theme::INK_PRIMARY, dpi),
-            5 => draw_letter_badge(hdc, rc, "T", theme::INK_PRIMARY, dpi),
-            6 => draw_step_tool_icon(hdc, rc, theme::ACCENT_GOLD, dpi),
-            _ => draw_blur_icon(hdc, rc, theme::INK_PRIMARY, dpi),
+            3 => draw_shape_tool_icon(hdc, rc, 0, active_stroke_col, dpi),
+            4 => draw_shape_tool_icon(hdc, rc, 1, active_stroke_col, dpi),
+            5 => draw_shape_tool_icon(hdc, rc, 3, active_stroke_col, dpi),
+            6 => draw_shape_tool_icon(hdc, rc, 2, active_stroke_col, dpi),
+            7 => draw_letter_badge(hdc, rc, "T", theme::INK_PRIMARY, dpi),
+            8 => draw_step_tool_icon(hdc, rc, theme::ACCENT_GOLD, dpi),
+            9 => draw_blur_icon(hdc, rc, theme::INK_PRIMARY, dpi),
+            _ => draw_eraser_icon(hdc, rc, theme::INK_PRIMARY, dpi),
         }
         st.buttons.push(UiButton { rect: rc, action: act, tooltip: tip });
         cx += btn_s + gap;
@@ -2537,14 +2957,10 @@ unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
     draw_trash_icon(hdc, rc_trash, theme::STATUS_DANGER, dpi);
     st.buttons.push(UiButton { rect: rc_trash, action: HitAction::Discard, tooltip: "Descartar captura de tela (Esc)" });
 
-    // Row 2 Contextual Sub-Bar
+    // Row 2 Inline Style Bar (8 colors + thickness + Preencher/Fundo when applicable)
     if show_row2 {
         let r2_y = bar1_rc.bottom + scale_px(6, dpi);
-        if st.shapes_tray_open || st.tool.is_shape() {
-            paint_shapes_subbar(hdc, st, bx, r2_y, btn_s, pad, gap, sep_w);
-        } else {
-            paint_inline_style_subbar(hdc, st, bx, r2_y, btn_s, pad, gap, sep_w);
-        }
+        paint_inline_style_subbar(hdc, st, bx, r2_y, btn_s, pad, gap, sep_w);
     }
 
     // Active Popups (rendered last so they sit above Row 1 & Row 2)
@@ -2554,105 +2970,6 @@ unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
         OpenPopup::StrokeColor => paint_color_popup(hdc, st, false),
         _ => {}
     }
-}
-
-unsafe fn paint_shapes_subbar(
-    hdc: HDC,
-    st: &mut SnipSession,
-    bx: i32,
-    by: i32,
-    btn_s: i32,
-    pad: i32,
-    gap: i32,
-    sep_w: i32,
-) {
-    let dpi = st.dpi;
-    let fill_w = scale_px(108, dpi);
-    let stroke_w = scale_px(108, dpi);
-    let size_btn = scale_px(26, dpi);
-    let total_w = pad * 2
-        + (btn_s + gap) * 4
-        + sep_w
-        + fill_w
-        + gap
-        + stroke_w
-        + sep_w
-        + (size_btn + gap) * 4;
-    let bar_rc = RECT {
-        left: bx,
-        top: by,
-        right: bx + total_w,
-        bottom: by + btn_s + pad * 2,
-    };
-    draw_rounded_box(hdc, bar_rc, scale_px(12, dpi), rgb(16, 19, 32), rgb(56, 66, 102));
-
-    let mut cx = bx + pad;
-    let y0 = by + pad;
-    let shape_tools = [
-        (MarkupTool::Rect, "Retangulo (R)", 0u8),
-        (MarkupTool::Ellipse, "Circulo / Elipse (O)", 1u8),
-        (MarkupTool::Line, "Linha reta (L)", 2u8),
-        (MarkupTool::Arrow, "Seta (A)", 3u8),
-    ];
-    for (tool, tip, kind) in shape_tools {
-        let rc = RECT { left: cx, top: y0, right: cx + btn_s, bottom: y0 + btn_s };
-        paint_icon_button_bg(
-            hdc,
-            rc,
-            st.tool == tool,
-            st.hover_action == Some(HitAction::Tool(tool)),
-            false,
-            dpi,
-        );
-        draw_shape_tool_icon(hdc, rc, kind, theme::INK_PRIMARY, dpi);
-        st.buttons.push(UiButton { rect: rc, action: HitAction::Tool(tool), tooltip: tip });
-        cx += btn_s + gap;
-    }
-
-    draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
-    cx += sep_w;
-
-    // Preencher ▾
-    let rc_fill = RECT { left: cx, top: y0, right: cx + fill_w, bottom: y0 + btn_s };
-    paint_icon_button_bg(
-        hdc,
-        rc_fill,
-        st.open_popup == OpenPopup::FillColor,
-        st.hover_action == Some(HitAction::OpenFillMenu),
-        false,
-        dpi,
-    );
-    draw_color_dropdown_label(hdc, rc_fill, "Preencher", st.fill_color, dpi);
-    st.buttons.push(UiButton {
-        rect: rc_fill,
-        action: HitAction::OpenFillMenu,
-        tooltip: "Cor de preenchimento da forma",
-    });
-    cx += fill_w + gap;
-
-    // Contorno ▾
-    let rc_stroke = RECT { left: cx, top: y0, right: cx + stroke_w, bottom: y0 + btn_s };
-    paint_icon_button_bg(
-        hdc,
-        rc_stroke,
-        st.open_popup == OpenPopup::StrokeColor,
-        st.hover_action == Some(HitAction::OpenStrokeMenu),
-        false,
-        dpi,
-    );
-    draw_color_dropdown_label(hdc, rc_stroke, "Contorno", Some(st.stroke_color), dpi);
-    st.buttons.push(UiButton {
-        rect: rc_stroke,
-        action: HitAction::OpenStrokeMenu,
-        tooltip: "Cor do contorno / seta",
-    });
-    cx += stroke_w;
-
-    draw_vsep(hdc, cx + sep_w / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
-    cx += sep_w;
-
-    // Stroke thickness pills (2, 4, 7, 12)
-    paint_thickness_pills(hdc, st, cx, y0, size_btn, btn_s, gap);
 }
 
 unsafe fn paint_inline_style_subbar(
@@ -2666,13 +2983,16 @@ unsafe fn paint_inline_style_subbar(
     sep_w: i32,
 ) {
     let dpi = st.dpi;
-    let sw_s = scale_px(26, dpi);
-    let size_btn = scale_px(26, dpi);
+    let sw_s = scale_px(24, dpi);
+    let size_btn = scale_px(24, dpi);
+    let show_fill = matches!(st.tool, MarkupTool::Rect | MarkupTool::Ellipse);
+    let fill_w = if show_fill { scale_px(108, dpi) + sep_w } else { 0 };
     let pill_w = if st.tool == MarkupTool::Text { scale_px(68, dpi) + sep_w } else { 0 };
     let total_w = pad * 2
         + (sw_s + gap) * (PALETTE_SWATCHES.len() as i32)
         + sep_w
         + (size_btn + gap) * 4
+        + fill_w
         + pill_w;
 
     let bar_rc = RECT {
@@ -2697,13 +3017,13 @@ unsafe fn paint_inline_style_subbar(
         let active = st.stroke_color == *col;
         let hovered = st.hover_action == Some(HitAction::PickInlineColor(idx));
         let border = if active {
-            rgb(56, 189, 248)
+            theme::ACCENT_GOLD
         } else if hovered {
             rgb(248, 250, 252)
         } else {
             rgb(52, 60, 88)
         };
-        draw_rounded_box(hdc, rc, scale_px(13, dpi), rgb(col.r, col.g, col.b), border);
+        draw_rounded_box(hdc, rc, scale_px(12, dpi), rgb(col.r, col.g, col.b), border);
         if active {
             let inner = RECT {
                 left: rc.left + 3,
@@ -2731,6 +3051,31 @@ unsafe fn paint_inline_style_subbar(
     cx += sep_w;
 
     cx = paint_thickness_pills(hdc, st, cx, y0, size_btn, btn_s, gap);
+
+    if show_fill {
+        draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
+        cx += sep_w;
+        let rc_fill = RECT {
+            left: cx,
+            top: y0,
+            right: cx + scale_px(108, dpi),
+            bottom: y0 + btn_s,
+        };
+        paint_icon_button_bg(
+            hdc,
+            rc_fill,
+            st.open_popup == OpenPopup::FillColor,
+            st.hover_action == Some(HitAction::OpenFillMenu),
+            false,
+            dpi,
+        );
+        draw_color_dropdown_label(hdc, rc_fill, "Preencher", st.fill_color, dpi);
+        st.buttons.push(UiButton {
+            rect: rc_fill,
+            action: HitAction::OpenFillMenu,
+            tooltip: "Cor de preenchimento da forma",
+        });
+    }
 
     if st.tool == MarkupTool::Text {
         draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
@@ -2795,8 +3140,8 @@ unsafe fn paint_thickness_pills(
         let mid_x = (rc.left + rc.right) / 2;
         let mid_y = (rc.top + rc.bottom) / 2;
         let r = (*dot_d / 2).max(2);
-        let b = CreateSolidBrush(if active { rgb(56, 189, 248) } else { theme::INK_PRIMARY });
-        let p = CreatePen(PS_SOLID, 1, if active { rgb(56, 189, 248) } else { theme::INK_PRIMARY });
+        let b = CreateSolidBrush(if active { theme::ACCENT_GOLD } else { theme::INK_PRIMARY });
+        let p = CreatePen(PS_SOLID, 1, if active { theme::ACCENT_GOLD } else { theme::INK_PRIMARY });
         let ob = SelectObject(hdc, b);
         let op = SelectObject(hdc, p);
         let _ = Ellipse(hdc, mid_x - r, mid_y - r, mid_x + r, mid_y + r);
@@ -2961,7 +3306,7 @@ unsafe fn paint_color_popup(hdc: HDC, st: &mut SnipSession, is_fill: bool) {
             st.stroke_color == *col
         };
         let border = if selected {
-            rgb(56, 189, 248)
+            theme::ACCENT_GOLD
         } else if st.hover_action == Some(act) {
             rgb(248, 250, 252)
         } else {
@@ -3007,17 +3352,17 @@ unsafe fn paint_icon_button_bg(
     rc: RECT,
     active: bool,
     hovered: bool,
-    cyan_fill_when_active: bool,
+    accent_fill_when_active: bool,
     dpi: u32,
 ) {
     let (bg, border) = if active {
-        if cyan_fill_when_active {
-            (rgb(56, 189, 248), rgb(125, 211, 252))
+        if accent_fill_when_active {
+            (theme::ACCENT_GOLD, rgb(253, 224, 71))
         } else {
-            (rgb(32, 42, 70), rgb(56, 189, 248))
+            (theme::ACCENT_GOLD_MUTED, theme::ACCENT_GOLD)
         }
     } else if hovered {
-        (rgb(32, 38, 62), rgb(64, 76, 114))
+        (theme::BG_HOVER, theme::BORDER_STRONG)
     } else {
         return;
     };
@@ -3221,20 +3566,6 @@ unsafe fn draw_eraser_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
     let _ = RoundRect(hdc, cx - s, cy - s + 2, cx + s, cy + s - 1, 4, 4);
     let _ = MoveToEx(hdc, cx - 1, cy - s + 2, None);
     let _ = LineTo(hdc, cx - 1, cy + s - 1);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_shapes_group_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(6, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = Ellipse(hdc, cx - s, cy - s, cx + 2, cy + 2);
-    let _ = Rectangle(hdc, cx - 2, cy - 2, cx + s + 1, cy + s + 1);
     SelectObject(hdc, ob);
     SelectObject(hdc, op);
     let _ = DeleteObject(pen);

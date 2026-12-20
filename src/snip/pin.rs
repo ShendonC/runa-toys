@@ -1,9 +1,8 @@
 use crate::log;
 use crate::screen::{
-    create_top_down_dib, get_monitor_work_area_at, hinstance, pump_pending_messages,
-    show_osd_toast_styled, to_wide, trim_working_set, ToastKind, VirtualRect,
+    create_top_down_dib, get_monitor_work_area_at, hinstance, pump_pending_messages, to_wide,
+    trim_working_set, VirtualRect,
 };
-use crate::snip::clipboard::{copy_rgba_to_clipboard, save_png_quick};
 use crate::theme;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -13,8 +12,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreatePen, DeleteDC, DeleteObject, EndPaint, GetStockObject,
-    InvalidateRect, Rectangle, SelectObject, SetStretchBltMode, StretchBlt, UpdateWindow,
-    HALFTONE, HBITMAP, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    InvalidateRect, Rectangle, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+    UpdateWindow, HALFTONE, HBITMAP, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_ESCAPE,
@@ -124,8 +123,11 @@ pub fn spawn_pin(
     let hbm = create_dib_from_rgba(&rgba, w, h)?;
 
     let work = get_monitor_work_area_at(origin_rect.x + origin_rect.width / 2, origin_rect.y + origin_rect.height / 2);
-    let win_w = (w + 2).min(work.width.max(120));
-    let win_h = (h + 2).min(work.height.max(120));
+    let max_w = (work.width - 20).max(120);
+    let max_h = (work.height - 20).max(120);
+    let fit_scale = ((max_w as f32 / w as f32).min(max_h as f32 / h as f32)).min(1.0);
+    let win_w = ((w as f32 * fit_scale).round() as i32).max(24) + 2;
+    let win_h = ((h as f32 * fit_scale).round() as i32).max(24) + 2;
     let (wx, wy) = work.clamp_rect(origin_rect.x - 1, origin_rect.y - 1, win_w, win_h);
 
     let hwnd = unsafe {
@@ -159,7 +161,7 @@ pub fn spawn_pin(
                 src_w: w,
                 src_h: h,
                 hbm,
-                zoom: 1.0,
+                zoom: fit_scale,
                 opacity: 255,
                 save_dir,
             },
@@ -287,31 +289,40 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     );
                 }
             } else {
+                let mut r = RECT::default();
+                let (cx, cy, work) = if GetWindowRect(hwnd, &mut r).is_ok() {
+                    let cx = (r.left + r.right) / 2;
+                    let cy = (r.top + r.bottom) / 2;
+                    (cx, cy, get_monitor_work_area_at(cx, cy))
+                } else {
+                    (0, 0, get_monitor_work_area_at(0, 0))
+                };
                 let resize = PINS.with(|p| {
                     let mut mgr = p.borrow_mut();
                     let inst = mgr.windows.get_mut(&key)?;
                     let factor = if delta > 0 { 1.1f32 } else { 1.0 / 1.1f32 };
-                    inst.zoom = (inst.zoom * factor).clamp(0.25, 4.0);
-                    let nw = ((inst.src_w as f32 * inst.zoom).round() as i32).max(48) + 2;
-                    let nh = ((inst.src_h as f32 * inst.zoom).round() as i32).max(48) + 2;
+                    let min_zoom = (48.0 / inst.src_w.max(inst.src_h).max(1) as f32).min(0.25);
+                    let max_zoom = ((work.width as f32 / inst.src_w.max(1) as f32)
+                        .min(work.height as f32 / inst.src_h.max(1) as f32)
+                        .min(4.0))
+                    .max(min_zoom);
+                    inst.zoom = (inst.zoom * factor).clamp(min_zoom, max_zoom);
+                    let nw = ((inst.src_w as f32 * inst.zoom).round() as i32).max(24) + 2;
+                    let nh = ((inst.src_h as f32 * inst.zoom).round() as i32).max(24) + 2;
                     Some((nw, nh))
                 });
                 if let Some((nw, nh)) = resize {
-                    let mut r = RECT::default();
-                    if GetWindowRect(hwnd, &mut r).is_ok() {
-                        let cx = (r.left + r.right) / 2;
-                        let cy = (r.top + r.bottom) / 2;
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            cx - nw / 2,
-                            cy - nh / 2,
-                            nw,
-                            nh,
-                            SWP_NOACTIVATE | SWP_NOZORDER,
-                        );
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
+                    let (nx, ny) = work.clamp_rect(cx - nw / 2, cy - nh / 2, nw, nh);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
             }
             LRESULT(0)
@@ -325,12 +336,25 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 CMD_PIN_COPY => copy_pin(key),
                 CMD_PIN_SAVE => save_pin(key),
                 CMD_PIN_RESET => {
+                    let mut r = RECT::default();
+                    let (cx, cy, work) = if GetWindowRect(hwnd, &mut r).is_ok() {
+                        let cx = (r.left + r.right) / 2;
+                        let cy = (r.top + r.bottom) / 2;
+                        (cx, cy, get_monitor_work_area_at(cx, cy))
+                    } else {
+                        (0, 0, get_monitor_work_area_at(0, 0))
+                    };
                     let dims = PINS.with(|p| {
                         let mut mgr = p.borrow_mut();
                         let inst = mgr.windows.get_mut(&key)?;
-                        inst.zoom = 1.0;
+                        let fit = ((work.width - 20).max(120) as f32 / inst.src_w.max(1) as f32)
+                            .min((work.height - 20).max(120) as f32 / inst.src_h.max(1) as f32)
+                            .min(1.0);
+                        inst.zoom = fit;
                         inst.opacity = 255;
-                        Some((inst.src_w + 2, inst.src_h + 2))
+                        let nw = ((inst.src_w as f32 * fit).round() as i32).max(24) + 2;
+                        let nh = ((inst.src_h as f32 * fit).round() as i32).max(24) + 2;
+                        Some((nw, nh))
                     });
                     if let Some((nw, nh)) = dims {
                         let _ = SetLayeredWindowAttributes(
@@ -339,14 +363,15 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             255,
                             LWA_ALPHA,
                         );
+                        let (nx, ny) = work.clamp_rect(cx - nw / 2, cy - nh / 2, nw, nh);
                         let _ = SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
-                            0,
-                            0,
+                            nx,
+                            ny,
                             nw,
                             nh,
-                            SWP_NOACTIVATE | SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
+                            SWP_NOACTIVATE | SWP_NOZORDER,
                         );
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -377,6 +402,7 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 if !mem_dc.is_invalid() {
                     let old = SelectObject(mem_dc, hbm);
                     SetStretchBltMode(hdc, HALFTONE);
+                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
                     let _ = StretchBlt(
                         hdc,
                         1,
@@ -428,14 +454,7 @@ fn copy_pin(key: isize) {
             .map(|i| (i.rgba.clone(), i.src_w as u32, i.src_h as u32))
     });
     if let Some((rgba, w, h)) = data {
-        match copy_rgba_to_clipboard(&rgba, w, h) {
-            Ok(()) => show_osd_toast_styled(
-                "Captura copiada",
-                &format!("{w} x {h} px na area de transferencia"),
-                ToastKind::Success,
-            ),
-            Err(e) => show_osd_toast_styled("Falha ao copiar", &e, ToastKind::Error),
-        }
+        crate::snip::dispatch_async_export_copy(rgba, w, h, false, None);
     }
 }
 
@@ -447,14 +466,7 @@ fn save_pin(key: isize) {
             .map(|i| (i.rgba.clone(), i.src_w as u32, i.src_h as u32, i.save_dir.clone()))
     });
     if let Some((rgba, w, h, dir)) = data {
-        match save_png_quick(&rgba, w, h, dir.as_deref()) {
-            Ok(path) => show_osd_toast_styled(
-                "Captura salva",
-                &path.file_name().unwrap_or_default().to_string_lossy(),
-                ToastKind::Success,
-            ),
-            Err(e) => show_osd_toast_styled("Falha ao salvar", &e, ToastKind::Error),
-        }
+        crate::snip::dispatch_async_export_save_quick(rgba, w, h, dir);
     }
 }
 

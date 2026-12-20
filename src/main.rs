@@ -25,9 +25,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tray::{
-    TrayIcon, ID_EXIT, ID_LAUNCH_COLOR, ID_LAUNCH_OCR, ID_LAUNCH_SNIP_EDIT, ID_LAUNCH_SNIP_QUICK,
-    ID_OPEN_CONFIG, ID_OPEN_LOG, ID_OPEN_SETTINGS, ID_TOGGLE_AOT, ID_TOGGLE_COLOR, ID_TOGGLE_OCR,
-    ID_TOGGLE_PEEK, ID_TOGGLE_SNIP, ID_TOGGLE_SNIP_AUTOSAVE, ID_TOGGLE_SNIP_REPLACE, WM_TRAYICON,
+    TrayIcon, ID_EXIT, ID_LAUNCH_COLOR, ID_LAUNCH_OCR, ID_LAUNCH_SNIP_QUICK, ID_OPEN_CONFIG,
+    ID_OPEN_LOG, ID_OPEN_SETTINGS, ID_TOGGLE_AOT, ID_TOGGLE_COLOR, ID_TOGGLE_OCR, ID_TOGGLE_PEEK,
+    ID_TOGGLE_SNIP_AUTOSAVE, ID_TOGGLE_SNIP_REPLACE, WM_TRAYICON,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -47,8 +47,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
@@ -64,8 +64,6 @@ const MUTEX_NAME: PCWSTR = w!("Local\\RunaToysSingleInstance");
 const HK_ALWAYS_ON_TOP: i32 = 1;
 const HK_COLOR_PICKER: i32 = 2;
 const HK_TEXT_EXTRACTOR: i32 = 3;
-const HK_SNIP_QUICK: i32 = 4;
-const HK_SNIP_EDIT: i32 = 5;
 
 static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
 
@@ -182,14 +180,15 @@ fn main() {
         return;
     }
 
+    let mut initial_snip: Option<Option<bool>> = None;
     if args.iter().any(|a| a == "--snip" || a == "--snip-edit") {
         let edit_mode = args.iter().any(|a| a == "--snip-edit");
         if let Ok(existing) = unsafe { FindWindowW(HUB_CLASS, None) } {
             if !existing.0.is_null() {
                 let msg = if edit_mode {
-                    peek::WM_APP_HOTKEY_SNIP_EDIT
+                    snip::WM_APP_CLI_SNIP_EDIT
                 } else {
-                    peek::WM_APP_HOTKEY_SNIP_QUICK
+                    snip::WM_APP_CLI_SNIP_QUICK
                 };
                 unsafe {
                     let _ = PostMessageW(existing, msg, WPARAM(0), LPARAM(0));
@@ -197,7 +196,7 @@ fn main() {
                 return;
             }
         }
-        // Not running yet -> start daemon and immediately launch snip
+        initial_snip = Some(if edit_mode { Some(true) } else { None });
     }
 
     if args.iter().any(|a| a == "--self-test-gui") {
@@ -216,7 +215,7 @@ fn main() {
         std::process::exit(code);
     }
 
-    run_gui_app();
+    run_gui_app(initial_snip);
 }
 
 fn bytes_to_mb(bytes: u64) -> f64 {
@@ -597,7 +596,7 @@ unsafe extern "system" fn monitor_enum_proc(
     }
 }
 
-fn run_gui_app() {
+fn run_gui_app(initial_snip: Option<Option<bool>>) {
     let mutex_handle: HANDLE = unsafe {
         match CreateMutexW(None, false, MUTEX_NAME) {
             Ok(h) => {
@@ -688,6 +687,10 @@ fn run_gui_app() {
 
     sync_registrations(hwnd);
 
+    if let Some(markup_override) = initial_snip {
+        launch_snip_from_hub(hwnd, markup_override);
+    }
+
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -725,8 +728,6 @@ fn unregister_all_hotkeys(hwnd: HWND) {
         let _ = UnregisterHotKey(hwnd, HK_ALWAYS_ON_TOP);
         let _ = UnregisterHotKey(hwnd, HK_COLOR_PICKER);
         let _ = UnregisterHotKey(hwnd, HK_TEXT_EXTRACTOR);
-        let _ = UnregisterHotKey(hwnd, HK_SNIP_QUICK);
-        let _ = UnregisterHotKey(hwnd, HK_SNIP_EDIT);
     }
 }
 
@@ -804,32 +805,12 @@ fn sync_registrations(hwnd: HWND) {
     }
 
     if cfg.snip_enabled {
-        match try_register_hotkey(
-            hwnd,
-            HK_SNIP_QUICK,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            b'S' as u32,
-        ) {
-            Ok(()) => log::info("RegisterHotKey Snip Quick (Ctrl+Alt+S): OK"),
-            Err(code) => {
-                log::warn(&format!("RegisterHotKey Snip Quick (Ctrl+Alt+S): ERR={code}"));
-                warnings.push("Snip Quick (Ctrl+Alt+S) unavailable".to_string());
-            }
-        }
-        match try_register_hotkey(
-            hwnd,
-            HK_SNIP_EDIT,
-            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-            b'S' as u32,
-        ) {
-            Ok(()) => log::info("RegisterHotKey Snip Markup (Ctrl+Alt+Shift+S): OK"),
-            Err(code) => {
-                log::warn(&format!("RegisterHotKey Snip Markup (Ctrl+Alt+Shift+S): ERR={code}"));
-                warnings.push("Snip Markup (Ctrl+Alt+Shift+S) unavailable".to_string());
-            }
-        }
+        log::info(&format!(
+            "Snip & Quick Markup enabled (PrintScreen / Win+Shift+S intercept={})",
+            cfg.snip_replace_printscreen
+        ));
     } else {
-        log::info("RegisterHotKey Snip: disabled");
+        log::info("Snip & Quick Markup: disabled");
         snip::cancel();
     }
 
@@ -860,6 +841,9 @@ fn sync_registrations(hwnd: HWND) {
             }
             if cfg.peek_enabled {
                 warnings.push("Peek keyboard hook failed".to_string());
+            }
+            if ll_snip_replace {
+                warnings.push("Snip (PrintScreen / Win+Shift+S) hook failed".to_string());
             }
         }
     } else {
@@ -934,20 +918,18 @@ unsafe fn hub_wnd_proc_inner(
                 HK_COLOR_PICKER => {
                     let enabled = APP.with(|a| a.borrow().config.color_picker_enabled);
                     if enabled {
+                        snip::cancel();
+                        text_extractor::cancel();
                         color_picker::start(hwnd);
                     }
                 }
                 HK_TEXT_EXTRACTOR => {
                     let enabled = APP.with(|a| a.borrow().config.text_extractor_enabled);
                     if enabled {
+                        snip::cancel();
+                        color_picker::cancel();
                         text_extractor::start(hwnd);
                     }
-                }
-                HK_SNIP_QUICK => {
-                    launch_snip_from_hub(hwnd, None);
-                }
-                HK_SNIP_EDIT => {
-                    launch_snip_from_hub(hwnd, Some(true));
                 }
                 _ => {}
             }
@@ -978,12 +960,31 @@ unsafe fn hub_wnd_proc_inner(
             LRESULT(0)
         }
         peek::WM_APP_HOTKEY_SNIP_QUICK => {
-            launch_snip_from_hub(hwnd, Some(false));
+            launch_snip_from_hub(hwnd, None);
             LRESULT(0)
         }
         peek::WM_APP_HOTKEY_SNIP_EDIT => {
-            suppress_win_key_start_menu();
+            launch_snip_from_hub(hwnd, None);
+            LRESULT(0)
+        }
+        peek::WM_APP_HOTKEY_SNIP_CANCEL => {
+            snip::cancel();
+            LRESULT(0)
+        }
+        snip::WM_APP_CLI_SNIP_QUICK => {
+            launch_snip_from_hub(hwnd, None);
+            LRESULT(0)
+        }
+        snip::WM_APP_CLI_SNIP_EDIT => {
             launch_snip_from_hub(hwnd, Some(true));
+            LRESULT(0)
+        }
+        snip::WM_APP_SNIP_TOAST => {
+            snip::handle_snip_toast(hwnd);
+            LRESULT(0)
+        }
+        snip::WM_APP_SNIP_SAVE_AS => {
+            snip::handle_snip_save_as(hwnd);
             LRESULT(0)
         }
         snip::WM_APP_SNIP_TO_COLOR => {
@@ -996,11 +997,14 @@ unsafe fn hub_wnd_proc_inner(
         }
         snip::WM_APP_SNIP_MARKUP_CHANGED => {
             let enabled = wparam.0 != 0;
-            APP.with(|a| {
+            let cfg = APP.with(|a| {
                 let mut st = a.borrow_mut();
                 st.config.snip_quick_markup_default = enabled;
                 let _ = st.config.save();
+                st.config.clone()
             });
+            let warnings = APP.with(|a| a.borrow().hotkey_warnings.clone());
+            settings::sync_external_state(&cfg, &warnings, always_on_top::pinned_count());
             LRESULT(0)
         }
         color_picker::WM_APP_COLOR_MOVE => {
@@ -1055,6 +1059,10 @@ unsafe fn hub_wnd_proc_inner(
         }
         settings::WM_APP_LAUNCH_OCR => {
             text_extractor::start(hwnd);
+            LRESULT(0)
+        }
+        settings::WM_APP_LAUNCH_SNIP => {
+            launch_snip_from_hub(hwnd, None);
             LRESULT(0)
         }
         text_extractor::WM_APP_OCR_DONE => {
@@ -1114,26 +1122,14 @@ unsafe fn hub_wnd_proc_inner(
                     text_extractor::start(hwnd);
                 }
                 ID_LAUNCH_SNIP_QUICK => {
-                    launch_snip_from_hub(hwnd, Some(false));
-                }
-                ID_LAUNCH_SNIP_EDIT => {
-                    launch_snip_from_hub(hwnd, Some(true));
-                }
-                ID_TOGGLE_SNIP => {
-                    let cfg = APP.with(|a| {
-                        let mut st = a.borrow_mut();
-                        st.config.snip_enabled = !st.config.snip_enabled;
-                        let _ = st.config.save();
-                        st.config.clone()
-                    });
-                    sync_registrations(hwnd);
-                    let warnings = APP.with(|a| a.borrow().hotkey_warnings.clone());
-                    settings::sync_external_state(&cfg, &warnings, always_on_top::pinned_count());
+                    launch_snip_from_hub(hwnd, None);
                 }
                 ID_TOGGLE_SNIP_REPLACE => {
                     let cfg = APP.with(|a| {
                         let mut st = a.borrow_mut();
-                        st.config.snip_replace_printscreen = !st.config.snip_replace_printscreen;
+                        let next = !(st.config.snip_enabled && st.config.snip_replace_printscreen);
+                        st.config.snip_enabled = next;
+                        st.config.snip_replace_printscreen = next;
                         let _ = st.config.save();
                         st.config.clone()
                     });

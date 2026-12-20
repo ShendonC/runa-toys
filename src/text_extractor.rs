@@ -381,9 +381,7 @@ fn finish_selection_and_ocr(hwnd: HWND) {
 pub fn run_ocr_on_bgra(hub_hwnd: HWND, bgra: Vec<u8>, width: i32, height: i32) {
     HUB_HWND.store(hub_hwnd.0 as isize, Ordering::SeqCst);
     std::thread::spawn(move || {
-        unsafe {
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        }
+        let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
         let outcome = match run_winrt_ocr(&bgra, width, height) {
             Ok(text) if !text.is_empty() => {
                 let char_count = text.chars().count();
@@ -428,8 +426,10 @@ pub fn run_ocr_on_bgra(hub_hwnd: HWND, bgra: Vec<u8>, width: i32, height: i32) {
                 let _ = PostMessageW(hub, WM_APP_OCR_DONE, WPARAM(0), LPARAM(0));
             }
         }
-        unsafe {
-            RoUninitialize();
+        if ro_ok {
+            unsafe {
+                RoUninitialize();
+            }
         }
     });
 }
@@ -439,7 +439,9 @@ fn run_winrt_ocr(bgra: &[u8], width: i32, height: i32) -> Result<String, String>
         .map_err(|e| format!("Falha ao iniciar WinRT OcrEngine: {e}"))?;
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600) as i32;
 
-    let (pixels, w, h) = if width < 64 && height < 64 && width * 2 <= max_dim && height * 2 <= max_dim
+    let (pixels, w, h) = if (width < 64 || height < 64)
+        && width * 2 <= max_dim
+        && height * 2 <= max_dim
     {
         upscale_bgra_2x(bgra, width, height)
     } else if width > max_dim || height > max_dim {

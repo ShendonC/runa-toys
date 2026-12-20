@@ -194,14 +194,17 @@ pub fn pump_pending_messages() {
     }
 }
 
+pub const MASK_EXTRA_INFO: usize = 0x5255_4E41; // "RUNA" tag so WH_KEYBOARD_LL ignores only our own mask injection
+
 pub fn suppress_win_key_start_menu() {
-    // Classic mask-key injection so consuming Win+Shift+C in WH_KEYBOARD_LL never triggers Start menu on Win key-up.
+    // Classic 0xE8 unassigned mask-key injection so consuming Win+* in WH_KEYBOARD_LL never triggers Start menu on Win key-up.
     let inputs = [
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0xFF),
+                    wVk: VIRTUAL_KEY(0xE8),
+                    dwExtraInfo: MASK_EXTRA_INFO,
                     ..Default::default()
                 },
             },
@@ -210,8 +213,9 @@ pub fn suppress_win_key_start_menu() {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0xFF),
+                    wVk: VIRTUAL_KEY(0xE8),
                     dwFlags: KEYEVENTF_KEYUP,
+                    dwExtraInfo: MASK_EXTRA_INFO,
                     ..Default::default()
                 },
             },

@@ -2,8 +2,9 @@ use crate::log;
 use crate::screen::{
     apply_dark_rounded_dwm, copy_text_to_clipboard, create_top_down_dib, draw_text_str,
     format_system_time_local, from_wide_slice, get_cursor_pos, get_monitor_bounds_at_hwnd,
-    get_monitor_bounds_at_point, hinstance, pump_pending_messages, shell_open_path, to_wide,
-    track_mouse_leave, trim_working_set, VirtualRect,
+    get_monitor_bounds_at_point, hinstance, pump_pending_messages, shell_open_path,
+    suppress_win_key_start_menu, to_wide, track_mouse_leave, trim_working_set, VirtualRect,
+    MASK_EXTRA_INFO,
 };
 use crate::theme::{self, WEIGHT_BOLD, WEIGHT_NORMAL, WEIGHT_SEMIBOLD};
 use std::cell::RefCell;
@@ -73,6 +74,7 @@ pub const WM_APP_HOTKEY_COLOR: u32 = WM_APP + 44;
 pub const WM_APP_HOTKEY_OCR: u32 = WM_APP + 45;
 pub const WM_APP_HOTKEY_SNIP_QUICK: u32 = WM_APP + 46;
 pub const WM_APP_HOTKEY_SNIP_EDIT: u32 = WM_APP + 47;
+pub const WM_APP_HOTKEY_SNIP_CANCEL: u32 = WM_APP + 48;
 
 const PEEK_CLASS: PCWSTR = w!("RunaToysPeekWindow");
 const MAX_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
@@ -330,6 +332,11 @@ pub fn uninstall_hook() {
     LL_FALLBACK_COLOR.store(false, Ordering::SeqCst);
     LL_FALLBACK_OCR.store(false, Ordering::SeqCst);
     LL_SNIP_REPLACE.store(false, Ordering::SeqCst);
+    AOT_KEY_DOWN.store(false, Ordering::SeqCst);
+    COLOR_KEY_DOWN.store(false, Ordering::SeqCst);
+    OCR_KEY_DOWN.store(false, Ordering::SeqCst);
+    SNIP_PRTSCR_DOWN.store(false, Ordering::SeqCst);
+    SNIP_WIN_S_DOWN.store(false, Ordering::SeqCst);
 
     let hook = STATE.with(|s| {
         let mut st = s.borrow_mut();
@@ -1657,6 +1664,9 @@ unsafe fn global_kbd_ll_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code >= 0 && lparam.0 != 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let msg = wparam.0 as u32;
+        if kb.dwExtraInfo == MASK_EXTRA_INFO {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
         let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
         let vk = kb.vkCode as u16;
 
@@ -1672,14 +1682,18 @@ unsafe fn global_kbd_ll_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     return LRESULT(1);
                 }
             } else if vk == b'S' as u16 {
-                if SNIP_WIN_S_DOWN.swap(false, Ordering::SeqCst) {
+                let win_still_down = ((GetAsyncKeyState(VK_LWIN.0 as i32)
+                    | GetAsyncKeyState(VK_RWIN.0 as i32)) as u16
+                    & 0x8000)
+                    != 0;
+                if SNIP_WIN_S_DOWN.swap(false, Ordering::SeqCst) && win_still_down {
                     return LRESULT(1);
                 }
             }
             return CallNextHookEx(None, code, wparam, lparam);
         }
 
-        if !injected && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             let hub = HWND(HUB_HWND.load(Ordering::Relaxed) as *mut _);
             let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
@@ -1689,10 +1703,17 @@ unsafe fn global_kbd_ll_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 & 0x8000)
                 != 0;
 
-            // 1. WH_KEYBOARD_LL hotkey fallbacks when RegisterHotKey returned ERROR_HOTKEY_ALREADY_REGISTERED (1409)
+            // 0. Guarantee Esc cancels active Snip overlay even if foreground lock resisted focus
+            if vk == VK_ESCAPE.0 && crate::snip::is_active() && !hub.0.is_null() {
+                let _ = PostMessageW(hub, WM_APP_HOTKEY_SNIP_CANCEL, WPARAM(0), LPARAM(0));
+                return LRESULT(1);
+            }
+
+            // 1. WH_KEYBOARD_LL hotkey fallbacks (allow macro pads / remappers by only ignoring MASK_EXTRA_INFO)
             if win_down && shift_down && !ctrl_down && !alt_down && vk == b'C' as u16 {
                 if LL_FALLBACK_COLOR.load(Ordering::Relaxed) && !hub.0.is_null() {
                     if !COLOR_KEY_DOWN.swap(true, Ordering::AcqRel) {
+                        suppress_win_key_start_menu();
                         let _ = PostMessageW(hub, WM_APP_HOTKEY_COLOR, WPARAM(0), LPARAM(0));
                     }
                     return LRESULT(1);
@@ -1701,6 +1722,7 @@ unsafe fn global_kbd_ll_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             if win_down && shift_down && !ctrl_down && !alt_down && vk == b'T' as u16 {
                 if LL_FALLBACK_OCR.load(Ordering::Relaxed) && !hub.0.is_null() {
                     if !OCR_KEY_DOWN.swap(true, Ordering::AcqRel) {
+                        suppress_win_key_start_menu();
                         let _ = PostMessageW(hub, WM_APP_HOTKEY_OCR, WPARAM(0), LPARAM(0));
                     }
                     return LRESULT(1);
@@ -1709,6 +1731,7 @@ unsafe fn global_kbd_ll_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             if win_down && ctrl_down && !shift_down && !alt_down && vk == b'T' as u16 {
                 if LL_FALLBACK_AOT.load(Ordering::Relaxed) && !hub.0.is_null() {
                     if !AOT_KEY_DOWN.swap(true, Ordering::AcqRel) {
+                        suppress_win_key_start_menu();
                         let _ = PostMessageW(hub, WM_APP_HOTKEY_AOT, WPARAM(0), LPARAM(0));
                     }
                     return LRESULT(1);
@@ -1723,14 +1746,15 @@ unsafe fn global_kbd_ll_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 if win_down && shift_down && !ctrl_down && !alt_down && vk == b'S' as u16 {
                     if !SNIP_WIN_S_DOWN.swap(true, Ordering::AcqRel) {
+                        suppress_win_key_start_menu();
                         let _ = PostMessageW(hub, WM_APP_HOTKEY_SNIP_EDIT, WPARAM(0), LPARAM(0));
                     }
                     return LRESULT(1);
                 }
             }
 
-            // 2. Peek / Espiada trigger (Space / Ctrl+Space in File Explorer & Desktop)
-            if vk == VK_SPACE.0 && PEEK_HOOK_ENABLED.load(Ordering::Relaxed) {
+            // 2. Peek / Espiada trigger (Space / Ctrl+Space in File Explorer & Desktop — ignore injected)
+            if !injected && vk == VK_SPACE.0 && PEEK_HOOK_ENABLED.load(Ordering::Relaxed) {
                 let fg = GetForegroundWindow();
                 if PEEK_OPEN.load(Ordering::Relaxed) {
                     let peek_raw = PEEK_HWND.load(Ordering::Relaxed);

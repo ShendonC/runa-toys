@@ -1,13 +1,15 @@
 use crate::screen::{create_top_down_dib, draw_text_str, VirtualRect};
-use crate::theme::{create_ui_font, rgb, WEIGHT_BOLD, WEIGHT_SEMIBOLD};
+use crate::theme::{rgb, WEIGHT_BOLD, WEIGHT_SEMIBOLD};
 use tiny_skia::{
     BlendMode, Color, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap,
     PixmapMut, Rect, Stroke, StrokeDash, Transform,
 };
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
+    CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DT_CALCRECT, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,11 +211,12 @@ impl Annotation {
                 y,
                 text,
                 font_px,
+                pill_bg,
                 ..
             } => {
-                let approx_w = ((text.chars().count().max(1) as f32) * (*font_px as f32 * 0.62) + 22.0).max(44.0);
-                let approx_h = (*font_px as f32 * 1.55 + 10.0).max(28.0);
-                (*x, *y, *x + approx_w, *y + approx_h)
+                let (tw, th) = measure_text_size(text, (*font_px).max(12), WEIGHT_SEMIBOLD);
+                let (pad_x, pad_y) = if *pill_bg { (16.0, 8.0) } else { (4.0, 4.0) };
+                (*x, *y, *x + tw as f32 + pad_x, *y + th as f32 + pad_y)
             }
         }
     }
@@ -414,6 +417,7 @@ impl MarkupDoc {
         None
     }
 
+    #[cfg(test)]
     pub fn erase_at(&mut self, px: f32, py: f32, tolerance: f32) -> bool {
         if let Some(idx) = self.hit_test_topmost(px, py, tolerance) {
             self.snapshot_for_undo();
@@ -424,6 +428,36 @@ impl MarkupDoc {
         } else {
             false
         }
+    }
+
+    pub fn erase_segment(
+        &mut self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        tolerance: f32,
+        snapshotted: &mut bool,
+    ) -> bool {
+        let dist = dist_pt(x1, y1, x2, y2);
+        let steps = ((dist / 6.0).ceil() as usize).clamp(1, 32);
+        let mut erased_any = false;
+        for step in 0..=steps {
+            let t = step as f32 / steps as f32;
+            let px = x1 + (x2 - x1) * t;
+            let py = y1 + (y2 - y1) * t;
+            if let Some(idx) = self.hit_test_topmost(px, py, tolerance) {
+                if !*snapshotted {
+                    self.snapshot_for_undo();
+                    *snapshotted = true;
+                }
+                self.items.remove(idx);
+                self.selected = None;
+                self.recompute_next_step();
+                erased_any = true;
+            }
+        }
+        erased_any
     }
 
     pub fn delete_selected(&mut self) -> bool {
@@ -445,6 +479,16 @@ impl MarkupDoc {
         }
         for item in &mut self.items {
             item.translate(dx, dy);
+        }
+        for snap in &mut self.undo_history {
+            for item in snap {
+                item.translate(dx, dy);
+            }
+        }
+        for snap in &mut self.redo_history {
+            for item in snap {
+                item.translate(dx, dy);
+            }
         }
     }
 
@@ -498,8 +542,20 @@ pub fn render_composition_rgba(
     draft: Option<&Annotation>,
     draw_selection_chrome: bool,
 ) -> Option<Vec<u8>> {
-    if crop.is_empty() || crop.x < 0 || crop.y < 0 || crop.right() > full_w || crop.bottom() > full_h
+    if full_w <= 0
+        || full_h <= 0
+        || crop.is_empty()
+        || crop.x < 0
+        || crop.y < 0
+        || crop.right() > full_w
+        || crop.bottom() > full_h
     {
+        return None;
+    }
+    let required_bytes = (full_w as usize)
+        .checked_mul(full_h as usize)
+        .and_then(|n| n.checked_mul(4))?;
+    if full_bgra.len() < required_bytes {
         return None;
     }
     let w = crop.width as u32;
@@ -605,7 +661,7 @@ fn apply_freeform_mask(pixmap: &mut Pixmap, poly: &[Pt]) {
     let Some(mut mask) = Mask::new(pixmap.width(), pixmap.height()) else {
         return;
     };
-    mask.fill_path(&path, FillRule::EvenOdd, true, Transform::identity());
+    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
     let mask_data = mask.data();
     let pixels = pixmap.data_mut();
     for (px, &m) in pixels.chunks_exact_mut(4).zip(mask_data.iter()) {
@@ -690,8 +746,9 @@ fn draw_annotation(pm: &mut PixmapMut<'_>, ann: &Annotation) {
             let mut paint = Paint::default();
             paint.anti_alias = true;
             if *highlighter {
-                paint.set_color(color.with_alpha(128).to_skia());
-                paint.blend_mode = BlendMode::Multiply;
+                // SourceOver translucent stroke stays vivid on BOTH dark-mode IDEs and light pages
+                paint.set_color(color.with_alpha(96).to_skia());
+                paint.blend_mode = BlendMode::SourceOver;
             } else {
                 paint.set_color(color.to_skia());
             }
@@ -875,8 +932,15 @@ fn draw_annotation(pm: &mut PixmapMut<'_>, ann: &Annotation) {
             } else {
                 Rgba::opaque(252, 253, 255)
             };
-            let font_px = (*radius * 1.15).round() as i32;
-            blit_gdi_text_centered(pm, *cx, *cy, &label, text_col, font_px.max(12), WEIGHT_BOLD);
+            let font_scale = if *number >= 100 {
+                0.78
+            } else if *number >= 10 {
+                0.94
+            } else {
+                1.15
+            };
+            let font_px = (*radius * font_scale).round() as i32;
+            blit_gdi_text_centered(pm, *cx, *cy, &label, text_col, font_px.max(10), WEIGHT_BOLD);
         }
         Annotation::Text {
             x,
@@ -926,8 +990,73 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.finish()
 }
 
-/// Renders crisp native Segoe UI text via an offscreen Win32 DIB and composites onto the Pixmap
-/// using luminance-coverage alpha so PT-BR diacritics render cleanly in both preview and PNG export.
+/// Grayscale-antialiased Segoe UI font (no ClearType RGB subpixel bloat when extracting alpha).
+unsafe fn create_aa_ui_font(px_height: i32, weight: i32) -> HFONT {
+    CreateFontW(
+        -px_height.max(8),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        0,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        ANTIALIASED_QUALITY.0 as u32,
+        FF_DONTCARE.0 as u32,
+        w!("Segoe UI"),
+    )
+}
+
+fn measure_text_size(text: &str, font_px: i32, weight: i32) -> (i32, i32) {
+    if text.is_empty() {
+        return (24, (font_px as f32 * 1.3).round() as i32);
+    }
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return (
+                ((text.chars().count() as f32) * font_px as f32 * 0.58).round() as i32 + 8,
+                (font_px as f32 * 1.4).round() as i32,
+            );
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(HWND::default(), screen_dc);
+            return (
+                ((text.chars().count() as f32) * font_px as f32 * 0.58).round() as i32 + 8,
+                (font_px as f32 * 1.4).round() as i32,
+            );
+        }
+        let font = create_aa_ui_font(font_px, weight);
+        let old_f = SelectObject(mem_dc, font);
+        let mut measure = RECT {
+            left: 0,
+            top: 0,
+            right: 2048,
+            bottom: 256,
+        };
+        draw_text_str(
+            mem_dc,
+            text,
+            &mut measure,
+            DT_CALCRECT | DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(mem_dc, old_f);
+        let _ = DeleteObject(font);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND::default(), screen_dc);
+        (
+            (measure.right - measure.left + 6).clamp(8, 2048),
+            (measure.bottom - measure.top + 4).clamp(8, 256),
+        )
+    }
+}
+
+/// Renders crisp grayscale-antialiased Segoe UI text via an offscreen Win32 DIB and composites onto
+/// the Pixmap so PT-BR diacritics render cleanly in both preview and PNG export.
 fn rasterize_text_alpha(text: &str, font_px: i32, weight: i32) -> Option<(i32, i32, Vec<u8>)> {
     unsafe {
         let screen_dc = GetDC(HWND::default());
@@ -939,7 +1068,7 @@ fn rasterize_text_alpha(text: &str, font_px: i32, weight: i32) -> Option<(i32, i
             ReleaseDC(HWND::default(), screen_dc);
             return None;
         }
-        let font = create_ui_font(font_px, weight);
+        let font = create_aa_ui_font(font_px, weight);
         let old_f = SelectObject(mem_dc, font);
 
         let mut measure = RECT {
@@ -1218,5 +1347,125 @@ mod tests {
 
         let (ax, ay) = constrain_shift(0.0, 0.0, 100.0, 10.0, true);
         assert!(ax > 95.0 && ay.abs() < 1e-3);
+    }
+
+    #[test]
+    fn shift_all_keeps_undo_and_redo_histories_aligned() {
+        let mut doc = MarkupDoc::new();
+        doc.push(Annotation::StepBadge {
+            cx: 50.0,
+            cy: 60.0,
+            number: 1,
+            color: Rgba::opaque(255, 0, 0),
+            radius: 12.0,
+        });
+        doc.push(Annotation::StepBadge {
+            cx: 80.0,
+            cy: 90.0,
+            number: 2,
+            color: Rgba::opaque(0, 255, 0),
+            radius: 12.0,
+        });
+        doc.shift_all(10.0, -5.0);
+        assert!(doc.undo());
+        match &doc.items[0] {
+            Annotation::StepBadge { cx, cy, .. } => {
+                assert!((*cx - 60.0).abs() < 1e-3);
+                assert!((*cy - 55.0).abs() < 1e-3);
+            }
+            _ => panic!("expected StepBadge"),
+        }
+        assert!(doc.redo());
+        match &doc.items[1] {
+            Annotation::StepBadge { cx, cy, .. } => {
+                assert!((*cx - 90.0).abs() < 1e-3);
+                assert!((*cy - 85.0).abs() < 1e-3);
+            }
+            _ => panic!("expected StepBadge"),
+        }
+    }
+
+    #[test]
+    fn highlighter_stays_visible_on_dark_mode_background() {
+        let full_w = 40;
+        let full_h = 40;
+        // Pure Obsidian dark background (#06070D in BGRA)
+        let mut dark_bgra = vec![0u8; (full_w * full_h * 4) as usize];
+        for px in dark_bgra.chunks_exact_mut(4) {
+            px[0] = 13;
+            px[1] = 7;
+            px[2] = 6;
+            px[3] = 255;
+        }
+        let mut doc = MarkupDoc::new();
+        doc.push(Annotation::Stroke {
+            points: vec![Pt::new(5.0, 20.0), Pt::new(35.0, 20.0)],
+            color: Rgba::opaque(251, 191, 36), // Solar Gold highlighter
+            width: 16.0,
+            highlighter: true,
+        });
+        let out = render_composition_rgba(
+            &dark_bgra,
+            full_w,
+            full_h,
+            VirtualRect::new(0, 0, 40, 40),
+            None,
+            &doc,
+            None,
+            false,
+        )
+        .expect("dark mode highlight render");
+        let center = ((20 * 40 + 20) * 4) as usize;
+        // Must clearly brighten the dark background (Multiply would have darkened it to <= 6!)
+        assert!(out[center] > 70, "expected visible red channel, got {}", out[center]);
+        assert!(out[center + 1] > 50, "expected visible green channel, got {}", out[center + 1]);
+    }
+
+    #[test]
+    fn erase_segment_batches_undo_and_catches_fast_swipes() {
+        let mut doc = MarkupDoc::new();
+        doc.push(Annotation::Line {
+            x1: 50.0,
+            y1: 10.0,
+            x2: 50.0,
+            y2: 90.0,
+            color: Rgba::opaque(255, 0, 0),
+            width: 2.0,
+            arrow: false,
+        });
+        doc.push(Annotation::Line {
+            x1: 70.0,
+            y1: 10.0,
+            x2: 70.0,
+            y2: 90.0,
+            color: Rgba::opaque(0, 255, 0),
+            width: 2.0,
+            arrow: false,
+        });
+        let mut snapshotted = false;
+        // Fast horizontal swipe jumping straight from x=10 to x=95 crosses both thin vertical lines
+        assert!(doc.erase_segment(10.0, 50.0, 95.0, 50.0, 6.0, &mut snapshotted));
+        assert!(snapshotted);
+        assert!(doc.items.is_empty());
+        // Single Undo restores BOTH lines erased during that single drag!
+        assert!(doc.undo());
+        assert_eq!(doc.items.len(), 2);
+    }
+
+    #[test]
+    fn render_composition_rejects_short_bgra_buffer_without_panicking() {
+        let doc = MarkupDoc::new();
+        let tiny = vec![0u8; 16];
+        assert!(render_composition_rgba(
+            &tiny,
+            100,
+            100,
+            VirtualRect::new(0, 0, 10, 10),
+            None,
+            &doc,
+            None,
+            false,
+        )
+        .is_none());
     }
 }

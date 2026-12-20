@@ -34,10 +34,11 @@ pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 70;
 pub const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 71;
 pub const WM_APP_LAUNCH_COLOR: u32 = WM_APP + 72;
 pub const WM_APP_LAUNCH_OCR: u32 = WM_APP + 73;
+pub const WM_APP_LAUNCH_SNIP: u32 = WM_APP + 74;
 
 const SETTINGS_CLASS: PCWSTR = w!("RunaToysSettingsHud");
-const WIN_W_LOGICAL: i32 = 476;
-const WIN_H_LOGICAL: i32 = 548;
+const WIN_W_LOGICAL: i32 = 504;
+const WIN_H_LOGICAL: i32 = 612;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static HUB_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -46,6 +47,7 @@ static HUB_HWND: AtomicIsize = AtomicIsize::new(0);
 enum Hit {
     Close,
     ToggleModule(usize),
+    LaunchSnip,
     LaunchColor,
     LaunchOcr,
     PresetColor(usize),
@@ -275,7 +277,7 @@ fn launch_btn_rect(idx: usize, dpi: u32) -> RECT {
 
 fn preset_swatch_rect(idx: usize, dpi: u32) -> RECT {
     let x = scale_px(32, dpi) + (idx as i32) * scale_px(36, dpi);
-    let y = scale_px(384, dpi);
+    let y = scale_px(448, dpi);
     let sz = scale_px(26, dpi);
     RECT {
         left: x,
@@ -287,7 +289,7 @@ fn preset_swatch_rect(idx: usize, dpi: u32) -> RECT {
 
 fn thick_minus_rect(dpi: u32) -> RECT {
     let w = scale_px(WIN_W_LOGICAL, dpi);
-    let y = scale_px(384, dpi);
+    let y = scale_px(448, dpi);
     RECT {
         left: w - scale_px(124, dpi),
         top: y,
@@ -298,7 +300,7 @@ fn thick_minus_rect(dpi: u32) -> RECT {
 
 fn thick_plus_rect(dpi: u32) -> RECT {
     let w = scale_px(WIN_W_LOGICAL, dpi);
-    let y = scale_px(384, dpi);
+    let y = scale_px(448, dpi);
     RECT {
         left: w - scale_px(58, dpi),
         top: y,
@@ -309,7 +311,7 @@ fn thick_plus_rect(dpi: u32) -> RECT {
 
 fn sound_toggle_rect(dpi: u32) -> RECT {
     let w = scale_px(WIN_W_LOGICAL, dpi);
-    let y = scale_px(430, dpi);
+    let y = scale_px(494, dpi);
     RECT {
         left: w - scale_px(74, dpi),
         top: y,
@@ -319,7 +321,7 @@ fn sound_toggle_rect(dpi: u32) -> RECT {
 }
 
 fn open_config_rect(dpi: u32) -> RECT {
-    let y = scale_px(486, dpi);
+    let y = scale_px(550, dpi);
     RECT {
         left: scale_px(18, dpi),
         top: y,
@@ -329,7 +331,7 @@ fn open_config_rect(dpi: u32) -> RECT {
 }
 
 fn open_log_rect(dpi: u32) -> RECT {
-    let y = scale_px(486, dpi);
+    let y = scale_px(550, dpi);
     RECT {
         left: scale_px(174, dpi),
         top: y,
@@ -346,13 +348,16 @@ fn hit_test(x: i32, y: i32, dpi: u32) -> Option<Hit> {
     if rect_contains(close_rect(dpi), x, y) {
         return Some(Hit::Close);
     }
-    if rect_contains(launch_btn_rect(1, dpi), x, y) {
+    if rect_contains(launch_btn_rect(0, dpi), x, y) {
+        return Some(Hit::LaunchSnip);
+    }
+    if rect_contains(launch_btn_rect(2, dpi), x, y) {
         return Some(Hit::LaunchColor);
     }
-    if rect_contains(launch_btn_rect(3, dpi), x, y) {
+    if rect_contains(launch_btn_rect(4, dpi), x, y) {
         return Some(Hit::LaunchOcr);
     }
-    for i in 0..4 {
+    for i in 0..5 {
         if rect_contains(toggle_switch_rect(i, dpi), x, y) {
             return Some(Hit::ToggleModule(i));
         }
@@ -479,15 +484,27 @@ unsafe fn settings_wnd_proc_inner(
                     STATE.with(|s| {
                         let mut st = s.borrow_mut();
                         match idx {
-                            0 => st.cfg.always_on_top_enabled = !st.cfg.always_on_top_enabled,
-                            1 => st.cfg.color_picker_enabled = !st.cfg.color_picker_enabled,
-                            2 => st.cfg.peek_enabled = !st.cfg.peek_enabled,
+                            0 => {
+                                let next = !(st.cfg.snip_enabled && st.cfg.snip_replace_printscreen);
+                                st.cfg.snip_enabled = next;
+                                st.cfg.snip_replace_printscreen = next;
+                            }
+                            1 => st.cfg.always_on_top_enabled = !st.cfg.always_on_top_enabled,
+                            2 => st.cfg.color_picker_enabled = !st.cfg.color_picker_enabled,
+                            3 => st.cfg.peek_enabled = !st.cfg.peek_enabled,
                             _ => st.cfg.text_extractor_enabled = !st.cfg.text_extractor_enabled,
                         }
                         let _ = st.cfg.save();
                     });
                     notify_hub_changed();
                     let _ = InvalidateRect(hwnd, None, false);
+                }
+                Some(Hit::LaunchSnip) => {
+                    let hub = HWND(HUB_HWND.load(Ordering::Relaxed) as *mut _);
+                    let _ = DestroyWindow(hwnd);
+                    if !hub.0.is_null() {
+                        let _ = PostMessageW(hub, WM_APP_LAUNCH_SNIP, WPARAM(0), LPARAM(0));
+                    }
                 }
                 Some(Hit::LaunchColor) => {
                     let hub = HWND(HUB_HWND.load(Ordering::Relaxed) as *mut _);
@@ -787,44 +804,52 @@ unsafe fn paint_settings(hwnd: HWND) {
     );
     theme::draw_close_icon(mem_dc, cr, theme::INK_PRIMARY, scale_px(2, dpi).max(1));
 
-    // 4 Module Rows
+    // 5 Module Rows
     let aot_sub = if pinned_count > 0 {
         format!("{pinned_count} window(s) pinned  ·  Event-driven border")
     } else {
         "Pin active window with rounded frame".to_string()
     };
-    let modules: [(&str, &str, &str, bool, bool); 4] = [
+    let snip_active = cfg.snip_enabled && cfg.snip_replace_printscreen;
+    let modules: [(&str, &str, &str, bool, Option<Hit>); 5] = [
+        (
+            "Snip & Quick Markup",
+            "Instant capture, vector markup, blur & pin",
+            "PrtScr / Win+Shift+S",
+            snip_active,
+            Some(Hit::LaunchSnip),
+        ),
         (
             "Always on Top",
             &aot_sub,
             "Win+Ctrl+T",
             cfg.always_on_top_enabled,
-            false,
+            None,
         ),
         (
             "Color Picker",
             "Zoomed loupe, WCAG contrast & shade strip",
             "Win+Shift+C",
             cfg.color_picker_enabled,
-            true,
+            Some(Hit::LaunchColor),
         ),
         (
             "Peek Preview",
             "Instant Quick Look in File Explorer & Desktop",
             "Space",
             cfg.peek_enabled,
-            false,
+            None,
         ),
         (
             "Text Extractor (OCR)",
             "Off preserves Win11 Snipping Tool OCR",
             "Win+Shift+T",
             cfg.text_extractor_enabled,
-            true,
+            Some(Hit::LaunchOcr),
         ),
     ];
 
-    for (idx, (name, desc, hotkey, enabled, has_launch)) in modules.iter().enumerate() {
+    for (idx, (name, desc, hotkey, enabled, launch_hit)) in modules.iter().enumerate() {
         let rr = module_row_rect(idx, dpi);
         theme::draw_rounded_box(
             mem_dc,
@@ -850,7 +875,7 @@ unsafe fn paint_settings(hwnd: HWND) {
         let mut r_name = RECT {
             left: rr.left + scale_px(14, dpi),
             top: rr.top + scale_px(7, dpi),
-            right: rr.left + scale_px(195, dpi),
+            right: rr.left + scale_px(182, dpi),
             bottom: rr.top + scale_px(28, dpi),
         };
         draw_text_str(
@@ -863,10 +888,12 @@ unsafe fn paint_settings(hwnd: HWND) {
         // Hotkey pill next to module title
         SelectObject(mem_dc, f_mono);
         let hk_w = scale_px((hotkey.len() as i32) * 7 + 16, dpi);
+        let hk_left = rr.left + scale_px(184, dpi);
+        let hk_max_r = rr.right - scale_px(134, dpi);
         let hk_r = RECT {
-            left: rr.left + scale_px(178, dpi),
+            left: hk_left,
             top: rr.top + scale_px(9, dpi),
-            right: (rr.left + scale_px(178, dpi) + hk_w).min(rr.right - scale_px(128, dpi)),
+            right: (hk_left + hk_w).min(hk_max_r),
             bottom: rr.top + scale_px(27, dpi),
         };
         theme::draw_pill_button(
@@ -888,7 +915,7 @@ unsafe fn paint_settings(hwnd: HWND) {
         let mut r_desc = RECT {
             left: rr.left + scale_px(14, dpi),
             top: rr.top + scale_px(30, dpi),
-            right: rr.right - scale_px(130, dpi),
+            right: rr.right - scale_px(136, dpi),
             bottom: rr.bottom - scale_px(7, dpi),
         };
         draw_text_str(
@@ -898,13 +925,8 @@ unsafe fn paint_settings(hwnd: HWND) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        if *has_launch {
+        if let Some(l_hit) = *launch_hit {
             let lr = launch_btn_rect(idx, dpi);
-            let l_hit = if idx == 1 {
-                Hit::LaunchColor
-            } else {
-                Hit::LaunchOcr
-            };
             let l_hov = hover == Some(l_hit);
             SelectObject(mem_dc, f_sec);
             theme::draw_pill_button(
@@ -943,9 +965,9 @@ unsafe fn paint_settings(hwnd: HWND) {
     // Always on Top Customization Panel
     let pref_r = RECT {
         left: scale_px(18, dpi),
-        top: scale_px(344, dpi),
+        top: scale_px(408, dpi),
         right: w - scale_px(18, dpi),
-        bottom: scale_px(468, dpi),
+        bottom: scale_px(532, dpi),
     };
     theme::draw_rounded_box(
         mem_dc,
@@ -959,9 +981,9 @@ unsafe fn paint_settings(hwnd: HWND) {
     SetTextColor(mem_dc, theme::INK_SECONDARY);
     let mut r_p_title = RECT {
         left: scale_px(32, dpi),
-        top: scale_px(354, dpi),
+        top: scale_px(418, dpi),
         right: w / 2 + scale_px(20, dpi),
-        bottom: scale_px(376, dpi),
+        bottom: scale_px(440, dpi),
     };
     draw_text_str(
         mem_dc,
@@ -972,9 +994,9 @@ unsafe fn paint_settings(hwnd: HWND) {
 
     let mut r_t_lbl = RECT {
         left: w - scale_px(140, dpi),
-        top: scale_px(354, dpi),
+        top: scale_px(418, dpi),
         right: w - scale_px(32, dpi),
-        bottom: scale_px(376, dpi),
+        bottom: scale_px(440, dpi),
     };
     draw_text_str(
         mem_dc,
@@ -1059,9 +1081,9 @@ unsafe fn paint_settings(hwnd: HWND) {
     SetTextColor(mem_dc, theme::INK_SECONDARY);
     let mut r_snd = RECT {
         left: scale_px(32, dpi),
-        top: scale_px(428, dpi),
+        top: scale_px(492, dpi),
         right: w - scale_px(90, dpi),
-        bottom: scale_px(454, dpi),
+        bottom: scale_px(518, dpi),
     };
     draw_text_str(
         mem_dc,
@@ -1121,9 +1143,9 @@ unsafe fn paint_settings(hwnd: HWND) {
     SetTextColor(mem_dc, theme::INK_FAINT);
     let mut r_esc = RECT {
         left: scale_px(312, dpi),
-        top: scale_px(486, dpi),
+        top: scale_px(550, dpi),
         right: w - scale_px(18, dpi),
-        bottom: scale_px(518, dpi),
+        bottom: scale_px(582, dpi),
     };
     draw_text_str(
         mem_dc,

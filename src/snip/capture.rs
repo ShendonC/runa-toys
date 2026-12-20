@@ -4,8 +4,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic,
-    IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 #[derive(Debug, Clone)]
@@ -74,6 +75,19 @@ pub fn enumerate_snap_windows(vscreen: VirtualRect) -> Vec<WindowSnapRect> {
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             if (ex & WS_EX_TOOLWINDOW.0) != 0 {
                 return BOOL(1);
+            }
+            if (ex & WS_EX_LAYERED.0) != 0 {
+                if (ex & WS_EX_TRANSPARENT.0) != 0 {
+                    return BOOL(1);
+                }
+                let mut alpha = 255u8;
+                let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                    && (flags.0 & LWA_ALPHA.0) != 0
+                    && alpha == 0
+                {
+                    return BOOL(1);
+                }
             }
 
             let mut cloaked: u32 = 0;
