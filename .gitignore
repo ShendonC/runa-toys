@@ -1,0 +1,10 @@
+/target/
+/target_stage/
+/local/
+*.log
+*.tmp
+*.pdb
+.env
+.env.*
+config.json
+runa-toys-config.json

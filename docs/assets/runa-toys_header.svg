@@ -1,0 +1,188 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 240" width="960" height="240" role="img" aria-label="Runa Toys README Header">
+  <title>Runa Toys — Runa Suite Header Wordmark</title>
+  <defs>
+    <linearGradient id="runatoys-hdr-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D111E"/>
+      <stop offset="55%" stop-color="#080A12"/>
+      <stop offset="100%" stop-color="#06070D"/>
+    </linearGradient>
+    <linearGradient id="runatoys-hdr-accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="50%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="runatoys-hdr-div" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#FDE047" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#D97706" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="runatoys-hdr-glow" cx="14%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#D97706" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#D97706" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="runatoys-hdr-clip">
+      <rect x="2" y="2" width="956" height="236" rx="24"/>
+    </clipPath>
+
+    <linearGradient id="rtoys-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#15192B"/>
+      <stop offset="50%" stop-color="#0A0D16"/>
+      <stop offset="100%" stop-color="#06080F"/>
+    </linearGradient>
+    <linearGradient id="rtoys-rim" x1="8%" y1="6%" x2="92%" y2="94%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="50%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="rtoys-specular" x1="0%" y1="0%" x2="72%" y2="72%">
+      <stop offset="0%" stop-color="#F8FAFC" stop-opacity="0.26"/>
+      <stop offset="35%" stop-color="#F8FAFC" stop-opacity="0.07"/>
+      <stop offset="70%" stop-color="#F8FAFC" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rtoys-sheen" x1="0%" y1="0%" x2="65%" y2="82%">
+      <stop offset="0%" stop-color="#F8FAFC" stop-opacity="0.075"/>
+      <stop offset="48%" stop-color="#F8FAFC" stop-opacity="0.015"/>
+      <stop offset="100%" stop-color="#F8FAFC" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="rtoys-glow-tl" cx="24%" cy="18%" r="68%">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.28"/>
+      <stop offset="52%" stop-color="#FBBF24" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FBBF24" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="rtoys-glow-br" cx="82%" cy="84%" r="60%">
+      <stop offset="0%" stop-color="#D97706" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#D97706" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#D97706" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="rtoys-outer-glow" x="-14%" y="-14%" width="128%" height="128%">
+      <feGaussianBlur stdDeviation="6.5"/>
+    </filter>
+    <filter id="rtoys-glyph-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="9" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="rtoys-clip">
+      <rect x="24" y="24" width="464" height="464" rx="112" ry="112"/>
+    </clipPath>
+    <linearGradient id="rtoys-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="45%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="rtoys-gold-soft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#D97706" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="rtoys-spark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#FEF08A"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+  
+  </defs>
+
+  <!-- Obsidian OLED Banner Surface -->
+  <g clip-path="url(#runatoys-hdr-clip)">
+    <rect x="2" y="2" width="956" height="236" rx="24" fill="url(#runatoys-hdr-bg)"/>
+    <rect x="2" y="2" width="956" height="236" fill="url(#runatoys-hdr-glow)"/>
+    <!-- Subtle top luminous hairline -->
+    <rect x="2" y="2" width="956" height="3" fill="url(#runatoys-hdr-accent)" opacity="0.85"/>
+    <!-- Subtle architectural grid dots on right -->
+    <g fill="#F8FAFC" opacity="0.05">
+      <circle cx="840" cy="48" r="2"/><circle cx="864" cy="48" r="2"/><circle cx="888" cy="48" r="2"/><circle cx="912" cy="48" r="2"/>
+      <circle cx="840" cy="72" r="2"/><circle cx="864" cy="72" r="2"/><circle cx="888" cy="72" r="2"/><circle cx="912" cy="72" r="2"/>
+      <circle cx="840" cy="96" r="2"/><circle cx="864" cy="96" r="2"/><circle cx="888" cy="96" r="2"/><circle cx="912" cy="96" r="2"/>
+    </g>
+  </g>
+  <rect x="2" y="2" width="956" height="236" rx="24" fill="none" stroke="url(#runatoys-hdr-accent)" stroke-opacity="0.34" stroke-width="1.5"/>
+
+  <!-- Embedded App Icon scaled cleanly to 184x184 at (32, 28) -->
+  <g transform="translate(32, 28) scale(0.359375)">
+
+  <g id="runa-toys-icon">
+    <!-- Subtle controlled outer OLED refraction halo -->
+    <rect x="28" y="28" width="456" height="456" rx="108" ry="108"
+          fill="none" stroke="url(#rtoys-rim)" stroke-width="8"
+          opacity="0.34" filter="url(#rtoys-outer-glow)"/>
+
+    <!-- Obsidian OLED squircle body -->
+    <g clip-path="url(#rtoys-clip)">
+      <rect x="24" y="24" width="464" height="464" rx="112" ry="112" fill="url(#rtoys-bg)"/>
+      <rect x="24" y="24" width="464" height="464" fill="url(#rtoys-glow-tl)"/>
+      <rect x="24" y="24" width="464" height="464" fill="url(#rtoys-glow-br)"/>
+      <path d="M 24 24 L 488 24 L 488 184 C 350 226 170 250 24 318 Z" fill="url(#rtoys-sheen)"/>
+    </g>
+
+    <!-- Inner top-left specular hairline -->
+    <rect x="34" y="34" width="444" height="444" rx="102" ry="102"
+          fill="none" stroke="url(#rtoys-specular)" stroke-width="1.8"/>
+
+    <!-- Crisp outer luminous gradient rim -->
+    <rect x="28" y="28" width="456" height="456" rx="108" ry="108"
+          fill="none" stroke="url(#rtoys-rim)" stroke-width="9"/>
+    <!-- Unifying RUNA twin-peak geometric feline ear crown -->
+    <path d="M 220 96 L 230 72 L 247 87 L 265 87 L 282 72 L 292 96"
+          fill="none" stroke="url(#rtoys-rim)" stroke-width="4.5"
+          stroke-linecap="round" stroke-linejoin="round" opacity="0.82"/>
+    <circle cx="256" cy="95" r="2.5" fill="url(#rtoys-rim)" opacity="0.62"/>
+
+    <!-- 2x2 Precision Modular Utility Bento Grid (clean breathing space below ear crown) -->
+    <!-- Top-Left: Solid Solar Gold Flagship Module (AlwaysOnTop / Pin) -->
+    <rect x="118" y="138" width="124" height="124" rx="28" fill="url(#rtoys-gold)" filter="url(#rtoys-glyph-glow)"/>
+    <rect x="142" y="162" width="42" height="14" rx="7" fill="#0A0D16" opacity="0.68"/>
+    <circle cx="210" cy="169" r="9" fill="#0A0D16" opacity="0.68"/>
+
+    <!-- Top-Right: Popped-out Luminous Accent Tile (ColorPicker / Loupe) -->
+    <rect x="270" y="138" width="124" height="124" rx="28" fill="url(#rtoys-gold-soft)" stroke="url(#rtoys-gold)" stroke-width="10"/>
+    <circle cx="332" cy="200" r="23" fill="none" stroke="#FEF08A" stroke-width="8"/>
+    <circle cx="332" cy="200" r="8" fill="#FEF08A"/>
+
+    <!-- Bottom-Left: Precision OCR Frame Tile -->
+    <rect x="118" y="282" width="124" height="124" rx="28" fill="url(#rtoys-gold-soft)" stroke="url(#rtoys-gold)" stroke-width="10"/>
+    <line x1="148" y1="328" x2="212" y2="328" stroke="#FBBF24" stroke-width="10" stroke-linecap="round"/>
+    <line x1="148" y1="358" x2="194" y2="358" stroke="#F59E0B" stroke-width="10" stroke-linecap="round"/>
+
+    <!-- Bottom-Right: Solid Solar Gold Quick-Peek Module -->
+    <rect x="270" y="282" width="124" height="124" rx="28" fill="url(#rtoys-gold)" opacity="0.92"/>
+    <rect x="299" y="313" width="66" height="62" rx="14" fill="#0A0D16" opacity="0.72"/>
+    <circle cx="332" cy="344" r="14" fill="#FEF08A"/>
+
+    <!-- Center 4-Point Cyber Utility Spark bridging all 4 modules -->
+    <circle cx="256" cy="272" r="42" fill="#0A0D16"/>
+    <path d="M 256 228 Q 260 266 300 272 Q 260 278 256 316 Q 252 278 212 272 Q 252 266 256 228 Z"
+          fill="url(#rtoys-spark)" filter="url(#rtoys-glyph-glow)"/>
+  </g>
+
+  </g>
+
+  <!-- Architectural Hairline Divider -->
+  <rect x="242" y="42" width="1.6" height="156" fill="url(#runatoys-hdr-div)"/>
+
+  <!-- Kicker + Title + Subtitle + Feature Pills -->
+  <g>
+    <rect x="276" y="46" width="24" height="4" rx="2" fill="url(#runatoys-hdr-accent)"/>
+    <text x="310" y="53"
+          font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace"
+          font-weight="600" font-size="14.5" letter-spacing="0.18em"
+          fill="#FDE047">SYSTEM UTILITIES · WINDOWS 11</text>
+
+    <text x="276" y="114"
+          font-family="'Space Grotesk', 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif"
+          font-weight="700" font-size="54" letter-spacing="-0.03em"
+          fill="#F8FAFC">Runa Toys</text>
+
+    <text x="276" y="148"
+          font-family="'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif"
+          font-weight="400" font-size="18.5"
+          fill="#94A3B8">Ultra-lightweight Rust suite: AlwaysOnTop, ColorPicker, OCR &amp; Quick Peek</text>
+
+    <rect x="276" y="172" width="125" height="28" rx="14" fill="#131829" stroke="#FDE047" stroke-opacity="0.35" stroke-width="1.2"/><text x="338.5" y="190.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" font-size="12.5" letter-spacing="0.06em" fill="#CBD5E1">< 15 MB RAM</text>
+    <rect x="411" y="172" width="125" height="28" rx="14" fill="#131829" stroke="#FDE047" stroke-opacity="0.35" stroke-width="1.2"/><text x="473.5" y="190.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" font-size="12.5" letter-spacing="0.06em" fill="#CBD5E1">0% IDLE CPU</text>
+    <rect x="546" y="172" width="134" height="28" rx="14" fill="#131829" stroke="#FDE047" stroke-opacity="0.35" stroke-width="1.2"/><text x="613.0" y="190.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" font-size="12.5" letter-spacing="0.06em" fill="#CBD5E1">WINRT NATIVE</text>
+    <rect x="690" y="172" width="134" height="28" rx="14" fill="#131829" stroke="#FDE047" stroke-opacity="0.35" stroke-width="1.2"/><text x="757.0" y="190.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" font-size="12.5" letter-spacing="0.06em" fill="#CBD5E1">ZERO WEBVIEW</text>
+  </g>
+</svg>
