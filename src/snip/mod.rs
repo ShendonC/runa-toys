@@ -1,21 +1,26 @@
 pub mod capture;
 pub mod clipboard;
+pub mod hud;
 pub mod markup;
 pub mod pin;
 
 use crate::log;
 use crate::screen::{
-    create_top_down_dib, draw_text_str, get_cursor_pos, get_monitor_bounds_at_point, hinstance,
+    create_top_down_dib, get_cursor_pos, get_monitor_bounds_at_point, hinstance,
     show_osd_toast_styled, trim_working_set, ScreenCapture, ToastKind, VirtualRect,
 };
-use crate::theme::{
-    self, create_ui_font, draw_close_icon, draw_eyedropper_icon, draw_rounded_box, point_dpi, rgb,
-    scale_px, WEIGHT_BOLD, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
-};
+use crate::theme::{point_dpi, scale_px};
 use capture::{capture_virtual_screen, enumerate_snap_windows, hit_test_window, WindowSnapRect};
 use clipboard::{
     encode_clipboard_bundle, read_clipboard_text, save_png_dialog, write_encoded_to_clipboard,
     write_png_bytes_quick,
+};
+use hud::{
+    draw_antialiased_freeform_lasso, draw_antialiased_selection_chrome, measure_hud_text_on_dc,
+    measure_mono_text_on_dc, HudCanvas, HudIcon, COL_ACTIVE_BG, COL_BORDER, COL_DANGER,
+    COL_DANGER_HOVER_BG, COL_GLASS_BG, COL_GOLD, COL_GOLD_HOVER, COL_GOLD_SPLIT, COL_HOVER_BG,
+    COL_ICON_IDLE, COL_INK_DISABLED, COL_INK_MUTED, COL_INK_ON_GOLD, COL_INK_PRIMARY,
+    COL_INK_SECONDARY, COL_KBD_BG, COL_POPUP_BG, COL_SUBTLE_BG,
 };
 use markup::{
     constrain_shift, render_composition_rgba, Annotation, MarkupDoc, MarkupTool, Pt, Rgba,
@@ -27,14 +32,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect, GetDC, GetStockObject, InvalidateRect,
-    LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    HBITMAP, HDC, NULL_BRUSH, PAINTSTRUCT, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleDC, DeleteDC, DeleteObject, EndPaint, GdiFlush, GetDC,
+    InvalidateRect, ReleaseDC, SelectObject, UpdateWindow, HBITMAP, HDC, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -212,10 +214,28 @@ pub enum CaptureShape {
 impl CaptureShape {
     fn label(self) -> &'static str {
         match self {
-            Self::Rectangle => "Retangulo",
+            Self::Rectangle => "Ret\u{00e2}ngulo",
             Self::Window => "Janela",
             Self::FullScreen => "Tela inteira",
             Self::Freeform => "Forma livre",
+        }
+    }
+
+    fn icon(self) -> HudIcon {
+        match self {
+            Self::Rectangle => HudIcon::ShapeRect,
+            Self::Window => HudIcon::ShapeWindow,
+            Self::FullScreen => HudIcon::ShapeFullScreen,
+            Self::Freeform => HudIcon::ShapeFreeform,
+        }
+    }
+
+    fn key_hint(self) -> &'static str {
+        match self {
+            Self::Rectangle => "1",
+            Self::Window => "2",
+            Self::FullScreen => "3",
+            Self::Freeform => "4",
         }
     }
 }
@@ -318,6 +338,7 @@ struct SnipSession {
     orig_hbm: HBITMAP,
     dim_hbm: HBITMAP,
     back_hbm: HBITMAP,
+    back_bits: *mut u8,
     comp_hbm: HBITMAP,
     comp_bits: *mut u8,
     comp_w: i32,
@@ -366,6 +387,7 @@ impl Default for SnipSession {
             orig_hbm: HBITMAP::default(),
             dim_hbm: HBITMAP::default(),
             back_hbm: HBITMAP::default(),
+            back_bits: std::ptr::null_mut(),
             comp_hbm: HBITMAP::default(),
             comp_bits: std::ptr::null_mut(),
             comp_w: 0,
@@ -459,8 +481,8 @@ pub fn start(hub_hwnd: HWND, opts: SnipLaunchOptions) {
     };
     let snap_windows = enumerate_snap_windows(capture.rect);
 
-    let (orig_hbm, dim_hbm, back_hbm) = match create_session_bitmaps(&capture) {
-        Ok(triple) => triple,
+    let (orig_hbm, dim_hbm, back_hbm, back_bits) = match create_session_bitmaps(&capture) {
+        Ok(quad) => quad,
         Err(e) => {
             show_osd_toast_styled("Captura falhou", &e, ToastKind::Error);
             return;
@@ -475,6 +497,7 @@ pub fn start(hub_hwnd: HWND, opts: SnipLaunchOptions) {
         st.orig_hbm = orig_hbm;
         st.dim_hbm = dim_hbm;
         st.back_hbm = back_hbm;
+        st.back_bits = back_bits;
         st.comp_hbm = HBITMAP::default();
         st.comp_bits = std::ptr::null_mut();
         st.comp_w = 0;
@@ -649,7 +672,9 @@ fn ensure_overlay_class() {
     });
 }
 
-fn create_session_bitmaps(cap: &ScreenCapture) -> Result<(HBITMAP, HBITMAP, HBITMAP), String> {
+fn create_session_bitmaps(
+    cap: &ScreenCapture,
+) -> Result<(HBITMAP, HBITMAP, HBITMAP, *mut u8), String> {
     unsafe {
         let screen_dc = GetDC(HWND::default());
         if screen_dc.is_invalid() {
@@ -672,13 +697,16 @@ fn create_session_bitmaps(cap: &ScreenCapture) -> Result<(HBITMAP, HBITMAP, HBIT
                     return Err(e);
                 }
             };
-        let back_hbm = CreateCompatibleBitmap(screen_dc, cap.rect.width, cap.rect.height);
-        if back_hbm.is_invalid() {
-            let _ = DeleteObject(orig_hbm);
-            let _ = DeleteObject(dim_hbm);
-            ReleaseDC(HWND::default(), screen_dc);
-            return Err("CreateCompatibleBitmap failed".to_string());
-        }
+        let (back_hbm, back_bits) =
+            match create_top_down_dib(screen_dc, cap.rect.width, cap.rect.height) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = DeleteObject(orig_hbm);
+                    let _ = DeleteObject(dim_hbm);
+                    ReleaseDC(HWND::default(), screen_dc);
+                    return Err(e);
+                }
+            };
 
         let len = cap.bgra.len();
         std::ptr::copy_nonoverlapping(cap.bgra.as_ptr(), orig_bits, len);
@@ -691,7 +719,7 @@ fn create_session_bitmaps(cap: &ScreenCapture) -> Result<(HBITMAP, HBITMAP, HBIT
         }
 
         ReleaseDC(HWND::default(), screen_dc);
-        Ok((orig_hbm, dim_hbm, back_hbm))
+        Ok((orig_hbm, dim_hbm, back_hbm, back_bits))
     }
 }
 
@@ -718,6 +746,7 @@ fn free_session_resources() {
         st.orig_hbm = HBITMAP::default();
         st.dim_hbm = HBITMAP::default();
         st.back_hbm = HBITMAP::default();
+        st.back_bits = std::ptr::null_mut();
         st.comp_hbm = HBITMAP::default();
         st.comp_bits = std::ptr::null_mut();
         st.comp_w = 0;
@@ -2214,7 +2243,11 @@ unsafe fn paint_overlay(hwnd: HWND) {
         };
         let vw = cap.rect.width;
         let vh = cap.rect.height;
-        if st.back_hbm.is_invalid() || st.dim_hbm.is_invalid() || st.orig_hbm.is_invalid() {
+        if st.back_hbm.is_invalid()
+            || st.back_bits.is_null()
+            || st.dim_hbm.is_invalid()
+            || st.orig_hbm.is_invalid()
+        {
             return;
         }
 
@@ -2239,20 +2272,13 @@ unsafe fn paint_overlay(hwnd: HWND) {
 
         // 1. Fill full virtual desktop with dimmed capture
         let _ = BitBlt(back_dc, 0, 0, vw, vh, src_dc, 0, 0, SRCCOPY);
-        let _ = SetBkMode(back_dc, TRANSPARENT);
 
         // 2. Cutout bright selection or composed markup bitmap
         match st.phase {
             OverlayPhase::Selecting => {
-                let active_box = st.crop.or(st.hover_rect);
-                if let Some(r) = active_box {
+                if let Some(r) = st.crop.or(st.hover_rect) {
                     SelectObject(src_dc, st.orig_hbm);
                     let _ = BitBlt(back_dc, r.x, r.y, r.width, r.height, src_dc, r.x, r.y, SRCCOPY);
-                    draw_selection_border(back_dc, r, false, vw, vh, st.dpi);
-                    draw_dim_badge(back_dc, r, &st.hover_title, st.active_work, st.dpi);
-                }
-                if !st.freeform_raw.is_empty() {
-                    draw_freeform_lasso(back_dc, &st.freeform_raw);
                 }
             }
             OverlayPhase::Editing => {
@@ -2264,34 +2290,18 @@ unsafe fn paint_overlay(hwnd: HWND) {
                         SelectObject(src_dc, st.orig_hbm);
                         let _ = BitBlt(back_dc, r.x, r.y, r.width, r.height, src_dc, r.x, r.y, SRCCOPY);
                     }
-                    draw_selection_border(back_dc, r, true, vw, vh, st.dpi);
                 }
             }
         }
 
-        // 3. Rebuild interactive button hit-boxes & paint floating toolbars
-        st.buttons.clear();
-        match st.phase {
-            OverlayPhase::Selecting => {
-                paint_top_capture_bar(back_dc, &mut st);
-                if st.open_popup == OpenPopup::CaptureShape {
-                    paint_shape_dropdown(back_dc, &mut st);
-                }
-            }
-            OverlayPhase::Editing => {
-                register_resize_handle_hitboxes(&mut st);
-                paint_editing_toolbars(back_dc, &mut st);
-            }
-        }
+        // Flush GDI blits before compositing anti-aliased tiny-skia HUD + native ClearType text
+        let _ = GdiFlush();
+        let back_ptr = st.back_bits;
+        let back_slice =
+            std::slice::from_raw_parts_mut(back_ptr, (vw as usize) * (vh as usize) * 4);
+        render_hud_layer(&mut st, back_dc, back_slice, vw, vh);
 
-        // 4. Hover tooltip (above everything)
-        if let Some((btn_rc, tip)) = st.hover_tooltip {
-            if st.open_popup == OpenPopup::None {
-                paint_tooltip(back_dc, btn_rc, tip, st.active_work, st.dpi);
-            }
-        }
-
-        // 5. Present backbuffer atomically
+        // 3. Present backbuffer atomically
         let _ = BitBlt(hdc, 0, 0, vw, vh, back_dc, 0, 0, SRCCOPY);
 
         SelectObject(src_dc, old_src);
@@ -2303,90 +2313,112 @@ unsafe fn paint_overlay(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-unsafe fn draw_selection_border(
-    hdc: HDC,
-    r: VirtualRect,
-    editing: bool,
+unsafe fn render_hud_layer(
+    st: &mut SnipSession,
+    back_dc: HDC,
+    back_slice: &mut [u8],
     vw: i32,
     vh: i32,
-    dpi: u32,
 ) {
-    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    if editing {
-        let pen = CreatePen(PS_DOT, 1, rgb(245, 248, 255));
-        let old_p = SelectObject(hdc, pen);
-        let _ = Rectangle(
-            hdc,
-            (r.x - 1).max(0),
-            (r.y - 1).max(0),
-            (r.right() + 1).min(vw),
-            (r.bottom() + 1).min(vh),
-        );
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(pen);
+    let scale = (st.dpi as f32 / 96.0).clamp(1.0, 2.5);
 
-        let arm = scale_px(14, dpi).min(r.width / 3).min(r.height / 3).max(6);
-        let thick = scale_px(3, dpi).max(2);
-        let white_brush = CreateSolidBrush(rgb(248, 250, 252));
-        let fill_bar = |left: i32, top: i32, right: i32, bottom: i32| {
-            let rc = RECT { left, top, right, bottom };
-            let _ = FillRect(hdc, &rc, white_brush);
-        };
-        // Inset handles inside crop edges when selection touches screen boundary (e.g. FullScreen)
-        let l = (r.x - thick).max(0);
-        let t = (r.y - thick).max(0);
-        let rr = (r.right() + thick).min(vw);
-        let bb = (r.bottom() + thick).min(vh);
-        fill_bar(l, t, l + arm, t + thick);
-        fill_bar(l, t, l + thick, t + arm);
-        fill_bar(rr - arm, t, rr, t + thick);
-        fill_bar(rr - thick, t, rr, t + arm);
-        fill_bar(l, bb - thick, l + arm, bb);
-        fill_bar(l, bb - arm, l + thick, bb);
-        fill_bar(rr - arm, bb - thick, rr, bb);
-        fill_bar(rr - thick, bb - arm, rr, bb);
-        let mid_x = r.x + r.width / 2;
-        let mid_y = r.y + r.height / 2;
-        let half_bar = scale_px(11, dpi).min(r.width / 5).max(5);
-        let half_v = scale_px(11, dpi).min(r.height / 5).max(5);
-        fill_bar(mid_x - half_bar, t, mid_x + half_bar, t + thick);
-        fill_bar(mid_x - half_bar, bb - thick, mid_x + half_bar, bb);
-        fill_bar(l, mid_y - half_v, l + thick, mid_y + half_v);
-        fill_bar(rr - thick, mid_y - half_v, rr, mid_y + half_v);
-        let _ = DeleteObject(white_brush);
-    } else {
-        let pen = CreatePen(PS_SOLID, 2, theme::ACCENT_GOLD);
-        let old_p = SelectObject(hdc, pen);
-        let _ = Rectangle(
-            hdc,
-            (r.x - 1).max(0),
-            (r.y - 1).max(0),
-            (r.right() + 1).min(vw),
-            (r.bottom() + 1).min(vh),
-        );
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(pen);
+    // 1. Selection border, resize handles, dimension badge & freeform lasso
+    match st.phase {
+        OverlayPhase::Selecting => {
+            if let Some(r) = st.crop.or(st.hover_rect) {
+                draw_antialiased_selection_chrome(back_slice, vw, vh, r, false, scale);
+                draw_dim_badge(
+                    back_dc,
+                    back_slice,
+                    vw,
+                    vh,
+                    r,
+                    &st.hover_title,
+                    st.active_work,
+                    st.dpi,
+                );
+            }
+            if !st.freeform_raw.is_empty() {
+                draw_antialiased_freeform_lasso(back_slice, vw, vh, &st.freeform_raw, scale);
+            }
+        }
+        OverlayPhase::Editing => {
+            if let Some(r) = st.crop {
+                draw_antialiased_selection_chrome(back_slice, vw, vh, r, true, scale);
+            }
+        }
     }
-    SelectObject(hdc, old_b);
+
+    // 2. Rebuild interactive button hit-boxes & paint floating anti-aliased toolbars
+    st.buttons.clear();
+    match st.phase {
+        OverlayPhase::Selecting => {
+            paint_top_capture_bar(back_dc, back_slice, vw, vh, st);
+            if st.open_popup == OpenPopup::CaptureShape {
+                paint_shape_dropdown(back_dc, back_slice, vw, vh, st);
+            }
+        }
+        OverlayPhase::Editing => {
+            register_resize_handle_hitboxes(st);
+            paint_editing_toolbars(back_dc, back_slice, vw, vh, st);
+        }
+    }
+
+    // 3. Hover tooltip (above Row 1 so Row 2 swatches stay uncovered; below Top Bar / Row 2)
+    if let Some((btn_rc, tip)) = st.hover_tooltip {
+        if st.open_popup == OpenPopup::None {
+            let prefer_above = st.phase == OverlayPhase::Editing
+                && !matches!(
+                    st.hover_action,
+                    Some(
+                        HitAction::PickInlineColor(_)
+                            | HitAction::PickStrokeSize(_)
+                            | HitAction::OpenFillMenu
+                            | HitAction::OpenStrokeMenu
+                            | HitAction::ToggleTextPill
+                    )
+                );
+            paint_tooltip(
+                back_dc,
+                back_slice,
+                vw,
+                vh,
+                btn_rc,
+                tip,
+                st.active_work,
+                st.dpi,
+                prefer_above,
+            );
+        }
+    }
 }
 
 unsafe fn draw_dim_badge(
-    hdc: HDC,
+    back_dc: HDC,
+    back_slice: &mut [u8],
+    vw: i32,
+    vh: i32,
     r: VirtualRect,
     extra_title: &str,
     work: VirtualRect,
     dpi: u32,
 ) {
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
     let label = if extra_title.is_empty() {
-        format!("{} x {} px", r.width, r.height)
+        format!("{} \u{00d7} {}", r.width, r.height)
     } else {
-        let short: String = extra_title.chars().take(28).collect();
-        format!("{short}  ({} x {})", r.width, r.height)
+        let short: String = extra_title.chars().take(26).collect();
+        format!("{short}  \u{00b7}  {} \u{00d7} {}", r.width, r.height)
     };
-    let h = scale_px(24, dpi);
-    let w = (scale_px(label.chars().count() as i32 * 7 + 20, dpi))
-        .clamp(scale_px(88, dpi), scale_px(320, dpi));
-    let desired_y = if r.y - h - 6 >= work.y + 4 { r.y - h - 6 } else { r.y + 6 };
+    let font_px = scale_px(12, dpi);
+    let text_w = measure_mono_text_on_dc(back_dc, &label, font_px, false);
+    let h = scale_px(26, dpi);
+    let w = (text_w + scale_px(20, dpi)).clamp(scale_px(76, dpi), scale_px(320, dpi));
+    let desired_y = if r.y - h - scale_px(8, dpi) >= work.y + 4 {
+        r.y - h - scale_px(8, dpi)
+    } else {
+        r.y + scale_px(8, dpi)
+    };
     let (bx, by) = work.clamp_rect(r.x, desired_y, w, h);
     let rc = RECT {
         left: bx,
@@ -2394,50 +2426,40 @@ unsafe fn draw_dim_badge(
         right: bx + w,
         bottom: by + h,
     };
-    draw_rounded_box(hdc, rc, scale_px(8, dpi), theme::BG_SURFACE, theme::ACCENT_GOLD);
-    let font = create_ui_font(scale_px(12, dpi), WEIGHT_SEMIBOLD);
-    let old_f = SelectObject(hdc, font);
-    SetTextColor(hdc, theme::ACCENT_GOLD);
-    let mut tr = rc;
-    draw_text_str(hdc, &label, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, old_f);
-    let _ = DeleteObject(font);
-}
-
-unsafe fn draw_freeform_lasso(hdc: HDC, pts: &[Pt]) {
-    if pts.len() < 2 {
+    let margin = scale_px(16, dpi);
+    let Some(mut hud) = HudCanvas::for_rect(rc, margin) else {
         return;
-    }
-    let pen = CreatePen(PS_SOLID, 2, theme::ACCENT_GOLD);
-    let old_p = SelectObject(hdc, pen);
-    let _ = MoveToEx(hdc, pts[0].x.round() as i32, pts[0].y.round() as i32, None);
-    for p in &pts[1..] {
-        let _ = LineTo(hdc, p.x.round() as i32, p.y.round() as i32);
-    }
-    if pts.len() >= 3 {
-        let _ = LineTo(hdc, pts[0].x.round() as i32, pts[0].y.round() as i32);
-    }
-    SelectObject(hdc, old_p);
-    let _ = DeleteObject(pen);
+    };
+    hud.draw_floating_panel(rc, 7.0 * scale, COL_GLASS_BG);
+    hud.draw_mono_text(rc, &label, font_px, false, true, COL_INK_PRIMARY);
+    hud.composite_onto_hdc(back_dc, back_slice, vw, vh);
 }
 
 // ============================================================================
-// Top Floating Capture Pill (zip1 1:1 layout)
+// Top Floating Capture Bar (Impeccable Operate Mode: Frosted Obsidian Glass)
 // ============================================================================
 
-unsafe fn paint_top_capture_bar(hdc: HDC, st: &mut SnipSession) {
+unsafe fn paint_top_capture_bar(
+    back_dc: HDC,
+    back_slice: &mut [u8],
+    vw: i32,
+    vh: i32,
+    st: &mut SnipSession,
+) {
     let dpi = st.dpi;
-    let btn_s = scale_px(36, dpi);
-    let gap = scale_px(6, dpi);
-    let pad = scale_px(8, dpi);
-    let shape_w = scale_px(124, dpi);
-    let markup_w = scale_px(154, dpi);
-    let sep_w = scale_px(9, dpi);
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+    let btn_s = scale_px(32, dpi);
+    let gap = scale_px(4, dpi);
+    let pad = scale_px(6, dpi);
+    let shape_w = scale_px(130, dpi);
+    let markup_w = scale_px(158, dpi);
+    let sep_w = scale_px(11, dpi);
 
-    let total_w = pad * 2 + shape_w + gap + markup_w + gap + btn_s * 2 + gap + sep_w + btn_s;
+    let total_w =
+        pad * 2 + shape_w + gap + markup_w + sep_w + btn_s + gap + btn_s + sep_w + btn_s;
     let total_h = btn_s + pad * 2;
     let bx = st.active_work.x + (st.active_work.width - total_w) / 2;
-    let by = st.active_work.y + scale_px(14, dpi);
+    let by = st.active_work.y + scale_px(16, dpi);
 
     let bar_rc = RECT {
         left: bx,
@@ -2445,212 +2467,226 @@ unsafe fn paint_top_capture_bar(hdc: HDC, st: &mut SnipSession) {
         right: bx + total_w,
         bottom: by + total_h,
     };
-    draw_rounded_box(hdc, bar_rc, scale_px(14, dpi), rgb(15, 18, 30), rgb(52, 62, 96));
+    let margin = scale_px(20, dpi);
+    let Some(mut hud) = HudCanvas::for_rect(bar_rc, margin) else {
+        return;
+    };
+    hud.draw_floating_panel(bar_rc, 12.0 * scale, COL_GLASS_BG);
 
     let mut cur_x = bx + pad;
     let y0 = by + pad;
+    let btn_r = 8.0 * scale;
+    let font_px = scale_px(13, dpi);
 
-    // 1. Capture Shape dropdown pill (icon + active mode label + caret)
+    // 1. Capture Shape dropdown pill
     let rc_shape = RECT {
         left: cur_x,
         top: y0,
         right: cur_x + shape_w,
         bottom: y0 + btn_s,
     };
-    let shape_active = st.open_popup == OpenPopup::CaptureShape;
-    paint_icon_button_bg(hdc, rc_shape, shape_active, st.hover_action == Some(HitAction::ShapeDropdown), false, dpi);
-    draw_capture_shape_icon(
-        hdc,
+    let shape_open = st.open_popup == OpenPopup::CaptureShape;
+    let shape_hover = st.hover_action == Some(HitAction::ShapeDropdown);
+    if shape_open {
+        hud.fill_rounded_rect(rc_shape, btn_r, COL_ACTIVE_BG, Some(COL_BORDER));
+    } else if shape_hover {
+        hud.fill_rounded_rect(rc_shape, btn_r, COL_HOVER_BG, None);
+    }
+    hud.draw_icon(
         RECT {
-            left: rc_shape.left + scale_px(6, dpi),
+            left: rc_shape.left + scale_px(7, dpi),
             top: rc_shape.top,
-            right: rc_shape.left + scale_px(30, dpi),
+            right: rc_shape.left + scale_px(27, dpi),
             bottom: rc_shape.bottom,
         },
-        st.shape,
-        theme::INK_PRIMARY,
-        dpi,
+        st.shape.icon(),
+        if shape_open || shape_hover {
+            COL_INK_PRIMARY
+        } else {
+            COL_ICON_IDLE
+        },
+        scale,
     );
-    let font_lbl = create_ui_font(scale_px(12, dpi), WEIGHT_SEMIBOLD);
-    let old_f = SelectObject(hdc, font_lbl);
-    SetTextColor(hdc, theme::INK_PRIMARY);
-    let mut shape_txt = RECT {
-        left: rc_shape.left + scale_px(32, dpi),
-        top: rc_shape.top,
-        right: rc_shape.right - scale_px(18, dpi),
-        bottom: rc_shape.bottom,
-    };
-    draw_text_str(hdc, st.shape.label(), &mut shape_txt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, old_f);
-    let _ = DeleteObject(font_lbl);
-    draw_down_caret(hdc, rc_shape.right - scale_px(10, dpi), (rc_shape.top + rc_shape.bottom) / 2, theme::INK_SECONDARY, dpi);
+    hud.draw_text(
+        RECT {
+            left: rc_shape.left + scale_px(31, dpi),
+            top: rc_shape.top,
+            right: rc_shape.right - scale_px(20, dpi),
+            bottom: rc_shape.bottom,
+        },
+        st.shape.label(),
+        font_px,
+        false,
+        false,
+        COL_INK_PRIMARY,
+    );
+    hud.draw_icon(
+        RECT {
+            left: rc_shape.right - scale_px(20, dpi),
+            top: rc_shape.top,
+            right: rc_shape.right - scale_px(4, dpi),
+            bottom: rc_shape.bottom,
+        },
+        HudIcon::CaretDown,
+        COL_INK_MUTED,
+        scale * 0.9,
+    );
     st.buttons.push(UiButton {
         rect: rc_shape,
         action: HitAction::ShapeDropdown,
-        tooltip: "Modo de captura (1-4)",
+        tooltip: "Modo de captura|1-4",
     });
     cur_x += shape_w + gap;
 
-    // 2. Marcação rápida (Ctrl + E) toggle pill (crystal-clear ON/OFF visual state)
+    // 2. Quick Markup toggle pill (quiet obsidian when OFF, crisp Solar Gold when ON)
     let rc_markup = RECT {
         left: cur_x,
         top: y0,
         right: cur_x + markup_w,
         bottom: y0 + btn_s,
     };
+    let mk_hover = st.hover_action == Some(HitAction::ToggleQuickMarkup);
     if st.quick_markup {
-        let fill = if st.hover_action == Some(HitAction::ToggleQuickMarkup) {
-            rgb(252, 211, 77)
-        } else {
-            theme::ACCENT_GOLD
-        };
-        draw_rounded_box(hdc, rc_markup, scale_px(8, dpi), fill, fill);
+        let fill = if mk_hover { COL_GOLD_HOVER } else { COL_GOLD };
+        hud.fill_rounded_rect(rc_markup, btn_r, fill, None);
+    } else if mk_hover {
+        hud.fill_rounded_rect(rc_markup, btn_r, COL_HOVER_BG, Some(COL_BORDER));
     } else {
-        let bg = if st.hover_action == Some(HitAction::ToggleQuickMarkup) {
-            rgb(32, 38, 62)
-        } else {
-            rgb(22, 26, 44)
-        };
-        draw_rounded_box(hdc, rc_markup, scale_px(8, dpi), bg, rgb(58, 68, 102));
+        hud.fill_rounded_rect(rc_markup, btn_r, COL_SUBTLE_BG, Some(COL_BORDER));
     }
-    let markup_ink = if st.quick_markup { theme::INK_ON_ACCENT } else { theme::INK_PRIMARY };
-    draw_quick_markup_icon(
-        hdc,
+    let mk_ink = if st.quick_markup {
+        COL_INK_ON_GOLD
+    } else if mk_hover {
+        COL_INK_PRIMARY
+    } else {
+        COL_ICON_IDLE
+    };
+    hud.draw_icon(
         RECT {
-            left: rc_markup.left + scale_px(6, dpi),
+            left: rc_markup.left + scale_px(8, dpi),
             top: rc_markup.top,
-            right: rc_markup.left + scale_px(30, dpi),
+            right: rc_markup.left + scale_px(28, dpi),
             bottom: rc_markup.bottom,
         },
-        markup_ink,
-        dpi,
+        HudIcon::QuickMarkup,
+        mk_ink,
+        scale * 0.95,
     );
-    let font_m = create_ui_font(scale_px(12, dpi), if st.quick_markup { WEIGHT_BOLD } else { WEIGHT_SEMIBOLD });
-    let old_fm = SelectObject(hdc, font_m);
-    SetTextColor(hdc, markup_ink);
-    let mut m_txt = RECT {
-        left: rc_markup.left + scale_px(32, dpi),
-        top: rc_markup.top,
-        right: rc_markup.right - scale_px(6, dpi),
-        bottom: rc_markup.bottom,
-    };
-    draw_text_str(hdc, "Marcacao rapida", &mut m_txt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, old_fm);
-    let _ = DeleteObject(font_m);
+    hud.draw_text(
+        RECT {
+            left: rc_markup.left + scale_px(32, dpi),
+            top: rc_markup.top,
+            right: rc_markup.right - scale_px(8, dpi),
+            bottom: rc_markup.bottom,
+        },
+        "Marca\u{00e7}\u{00e3}o r\u{00e1}pida",
+        font_px,
+        st.quick_markup,
+        false,
+        mk_ink,
+    );
     st.buttons.push(UiButton {
         rect: rc_markup,
         action: HitAction::ToggleQuickMarkup,
         tooltip: if st.quick_markup {
-            "LIGADO: abre editor com formas/setas/caneta (Ctrl+E)"
+            "Marca\u{00e7}\u{00e3}o r\u{00e1}pida ativa|Ctrl+E"
         } else {
-            "DESLIGADO: Print rapido copia direto pro Ctrl+C (Ctrl+E)"
+            "Print r\u{00e1}pido (Ctrl+C ao soltar)|Ctrl+E"
         },
     });
-    cur_x += markup_w + gap;
+    cur_x += markup_w;
 
-    // 3. Seletor de cores (native runa-toys ColorPicker!)
-    let rc_color = RECT {
-        left: cur_x,
-        top: y0,
-        right: cur_x + btn_s,
-        bottom: y0 + btn_s,
-    };
-    paint_icon_button_bg(
-        hdc,
-        rc_color,
-        false,
-        st.hover_action == Some(HitAction::LaunchColorPicker),
-        false,
-        dpi,
+    hud.draw_vsep(
+        cur_x + sep_w / 2,
+        y0 + scale_px(7, dpi),
+        y0 + btn_s - scale_px(7, dpi),
     );
-    draw_eyedropper_icon(hdc, rc_color, theme::INK_PRIMARY, scale_px(2, dpi).max(1));
-    st.buttons.push(UiButton {
-        rect: rc_color,
-        action: HitAction::LaunchColorPicker,
-        tooltip: "Seletor de cores (Runa Toys)",
-    });
-    cur_x += btn_s + gap;
-
-    // 4. Extrator de texto (native runa-toys WinRT OCR!)
-    let rc_ocr = RECT {
-        left: cur_x,
-        top: y0,
-        right: cur_x + btn_s,
-        bottom: y0 + btn_s,
-    };
-    paint_icon_button_bg(
-        hdc,
-        rc_ocr,
-        false,
-        st.hover_action == Some(HitAction::LaunchOcr),
-        false,
-        dpi,
-    );
-    draw_ocr_icon(hdc, rc_ocr, theme::INK_PRIMARY, dpi);
-    st.buttons.push(UiButton {
-        rect: rc_ocr,
-        action: HitAction::LaunchOcr,
-        tooltip: "Extrator de Texto OCR",
-    });
-    cur_x += btn_s;
-
-    // Divider
-    draw_vsep(hdc, cur_x + sep_w / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
     cur_x += sep_w;
 
-    // 5. Close X
+    // 3. Color Picker & OCR
+    for (act, icon, tip) in [
+        (
+            HitAction::LaunchColorPicker,
+            HudIcon::Eyedropper,
+            "Seletor de cores",
+        ),
+        (HitAction::LaunchOcr, HudIcon::Ocr, "Extrator de texto OCR"),
+    ] {
+        let rc = RECT {
+            left: cur_x,
+            top: y0,
+            right: cur_x + btn_s,
+            bottom: y0 + btn_s,
+        };
+        let hovered = st.hover_action == Some(act);
+        if hovered {
+            hud.fill_rounded_rect(rc, btn_r, COL_HOVER_BG, None);
+        }
+        hud.draw_icon(
+            rc,
+            icon,
+            if hovered {
+                COL_INK_PRIMARY
+            } else {
+                COL_ICON_IDLE
+            },
+            scale,
+        );
+        st.buttons.push(UiButton {
+            rect: rc,
+            action: act,
+            tooltip: tip,
+        });
+        cur_x += btn_s + gap;
+    }
+    cur_x -= gap;
+
+    hud.draw_vsep(
+        cur_x + sep_w / 2,
+        y0 + scale_px(7, dpi),
+        y0 + btn_s - scale_px(7, dpi),
+    );
+    cur_x += sep_w;
+
+    // 4. Close X
     let rc_close = RECT {
         left: cur_x,
         top: y0,
         right: cur_x + btn_s,
         bottom: y0 + btn_s,
     };
-    paint_icon_button_bg(
-        hdc,
+    let close_hover = st.hover_action == Some(HitAction::CloseOverlay);
+    if close_hover {
+        hud.fill_rounded_rect(rc_close, btn_r, COL_DANGER_HOVER_BG, None);
+    }
+    hud.draw_icon(
         rc_close,
-        false,
-        st.hover_action == Some(HitAction::CloseOverlay),
-        false,
-        dpi,
+        HudIcon::Close,
+        if close_hover {
+            COL_DANGER
+        } else {
+            COL_INK_SECONDARY
+        },
+        scale * 0.95,
     );
-    draw_close_icon(hdc, rc_close, theme::INK_PRIMARY, scale_px(2, dpi).max(1));
     st.buttons.push(UiButton {
         rect: rc_close,
         action: HitAction::CloseOverlay,
-        tooltip: "Fechar (Esc)",
+        tooltip: "Fechar|Esc",
     });
 
-    // Subtle 1-line mode hint below top bar when idle (disappears during drag or popup)
-    if st.open_popup == OpenPopup::None && matches!(st.drag, DragOp::None) && st.hover_tooltip.is_none() {
-        let hint = if st.quick_markup {
-            "Marcacao rapida ATIVA  |  Arraste para abrir caneta, circulo, seta, texto, blur e pin"
-        } else {
-            "Print rapido  |  Arraste e solte para copiar direto (Ctrl+C)  |  Ctrl+E para editar"
-        };
-        let hw = scale_px(510, dpi).min(st.active_work.width - 24);
-        let hh = scale_px(24, dpi);
-        let hx = st.active_work.x + (st.active_work.width - hw) / 2;
-        let hy = bar_rc.bottom + scale_px(6, dpi);
-        let hrc = RECT { left: hx, top: hy, right: hx + hw, bottom: hy + hh };
-        draw_rounded_box(
-            hdc,
-            hrc,
-            scale_px(8, dpi),
-            rgb(13, 16, 28),
-            if st.quick_markup { theme::ACCENT_GOLD } else { rgb(46, 55, 89) },
-        );
-        let hf = create_ui_font(scale_px(11, dpi), WEIGHT_SEMIBOLD);
-        let old_hf = SelectObject(hdc, hf);
-        SetTextColor(hdc, if st.quick_markup { theme::ACCENT_GOLD } else { theme::INK_SECONDARY });
-        let mut tr = hrc;
-        draw_text_str(hdc, hint, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(hdc, old_hf);
-        let _ = DeleteObject(hf);
-    }
+    hud.composite_onto_hdc(back_dc, back_slice, vw, vh);
 }
 
-unsafe fn paint_shape_dropdown(hdc: HDC, st: &mut SnipSession) {
+unsafe fn paint_shape_dropdown(
+    back_dc: HDC,
+    back_slice: &mut [u8],
+    vw: i32,
+    vh: i32,
+    st: &mut SnipSession,
+) {
     let dpi = st.dpi;
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
     let anchor = st
         .buttons
         .iter()
@@ -2660,11 +2696,11 @@ unsafe fn paint_shape_dropdown(hdc: HDC, st: &mut SnipSession) {
             left: st.active_work.x + 100,
             top: st.active_work.y + 60,
             right: st.active_work.x + 150,
-            bottom: st.active_work.y + 96,
+            bottom: st.active_work.y + 92,
         });
 
-    let item_h = scale_px(36, dpi);
-    let drop_w = scale_px(174, dpi);
+    let item_h = scale_px(32, dpi);
+    let drop_w = scale_px(196, dpi);
     let pad = scale_px(6, dpi);
     let modes = [
         CaptureShape::Rectangle,
@@ -2675,18 +2711,22 @@ unsafe fn paint_shape_dropdown(hdc: HDC, st: &mut SnipSession) {
     let drop_h = pad * 2 + item_h * (modes.len() as i32);
     let (dx, dy) = st
         .active_work
-        .clamp_rect(anchor.left, anchor.bottom + scale_px(6, dpi), drop_w, drop_h);
+        .clamp_rect(anchor.left, anchor.bottom + scale_px(8, dpi), drop_w, drop_h);
     let drop_rc = RECT {
         left: dx,
         top: dy,
         right: dx + drop_w,
         bottom: dy + drop_h,
     };
-    draw_rounded_box(hdc, drop_rc, scale_px(12, dpi), rgb(20, 24, 38), rgb(58, 68, 102));
 
-    let font = create_ui_font(scale_px(14, dpi), WEIGHT_SEMIBOLD);
-    let old_f = SelectObject(hdc, font);
+    let margin = scale_px(20, dpi);
+    let Some(mut hud) = HudCanvas::for_rect(drop_rc, margin) else {
+        return;
+    };
+    hud.draw_floating_panel(drop_rc, 10.0 * scale, COL_POPUP_BG);
 
+    let font_px = scale_px(13, dpi);
+    let hint_px = scale_px(11, dpi);
     for (i, mode) in modes.iter().enumerate() {
         let ry = drop_rc.top + pad + (i as i32) * item_h;
         let rc = RECT {
@@ -2697,37 +2737,70 @@ unsafe fn paint_shape_dropdown(hdc: HDC, st: &mut SnipSession) {
         };
         let selected = st.shape == *mode;
         let hovered = st.hover_action == Some(HitAction::PickShape(*mode));
-        if selected || hovered {
-            let bg = if hovered { rgb(42, 50, 78) } else { rgb(30, 38, 62) };
-            draw_rounded_box(hdc, rc, scale_px(8, dpi), bg, bg);
+        if hovered {
+            hud.fill_rounded_rect(rc, 7.0 * scale, COL_HOVER_BG, None);
+        } else if selected {
+            hud.fill_rounded_rect(rc, 7.0 * scale, COL_ACTIVE_BG, None);
         }
+        hud.draw_icon(
+            RECT {
+                left: rc.left + scale_px(8, dpi),
+                top: rc.top,
+                right: rc.left + scale_px(28, dpi),
+                bottom: rc.bottom,
+            },
+            mode.icon(),
+            if selected {
+                COL_GOLD
+            } else if hovered {
+                COL_INK_PRIMARY
+            } else {
+                COL_ICON_IDLE
+            },
+            scale * 0.95,
+        );
+        hud.draw_text(
+            RECT {
+                left: rc.left + scale_px(34, dpi),
+                top: rc.top,
+                right: rc.right - scale_px(30, dpi),
+                bottom: rc.bottom,
+            },
+            mode.label(),
+            font_px,
+            false,
+            false,
+            if selected || hovered {
+                COL_INK_PRIMARY
+            } else {
+                COL_ICON_IDLE
+            },
+        );
         if selected {
-            let pill = RECT {
-                left: rc.left + scale_px(3, dpi),
-                top: rc.top + scale_px(7, dpi),
-                right: rc.left + scale_px(6, dpi),
-                bottom: rc.bottom - scale_px(7, dpi),
-            };
-            let br = CreateSolidBrush(theme::ACCENT_GOLD);
-            let _ = FillRect(hdc, &pill, br);
-            let _ = DeleteObject(br);
+            hud.draw_icon(
+                RECT {
+                    left: rc.right - scale_px(24, dpi),
+                    top: rc.top,
+                    right: rc.right - scale_px(6, dpi),
+                    bottom: rc.bottom,
+                },
+                HudIcon::Check,
+                COL_GOLD,
+                scale * 0.85,
+            );
+        } else {
+            hud.draw_mono_right(
+                RECT {
+                    left: rc.left,
+                    top: rc.top,
+                    right: rc.right - scale_px(10, dpi),
+                    bottom: rc.bottom,
+                },
+                mode.key_hint(),
+                hint_px,
+                COL_INK_MUTED,
+            );
         }
-        let icon_rc = RECT {
-            left: rc.left + scale_px(10, dpi),
-            top: rc.top,
-            right: rc.left + scale_px(38, dpi),
-            bottom: rc.bottom,
-        };
-        draw_capture_shape_icon(hdc, icon_rc, *mode, theme::INK_PRIMARY, dpi);
-
-        SetTextColor(hdc, theme::INK_PRIMARY);
-        let mut text_rc = RECT {
-            left: rc.left + scale_px(42, dpi),
-            top: rc.top,
-            right: rc.right - scale_px(8, dpi),
-            bottom: rc.bottom,
-        };
-        draw_text_str(hdc, mode.label(), &mut text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         st.buttons.push(UiButton {
             rect: rc,
             action: HitAction::PickShape(*mode),
@@ -2735,19 +2808,17 @@ unsafe fn paint_shape_dropdown(hdc: HDC, st: &mut SnipSession) {
         });
     }
 
-    SelectObject(hdc, old_f);
-    let _ = DeleteObject(font);
+    hud.composite_onto_hdc(back_dc, back_slice, vw, vh);
 }
 
 // ============================================================================
-// Editing Floating Toolbars (zip2 1:1 layout + power upgrades)
+// Editing Floating Toolbars (Row 1 + Centered Row 2 Style Dock + Popups)
 // ============================================================================
 
 fn register_resize_handle_hitboxes(st: &mut SnipSession) {
     let Some(r) = st.crop else {
         return;
     };
-    // Bias handles outward (-3px inward, +14px outward) so small crops stay drawable inside!
     let out = scale_px(14, st.dpi);
     let inn = scale_px(3, st.dpi).min(r.width / 6).min(r.height / 6);
     let span_x = scale_px(10, st.dpi).min(r.width / 4).max(4);
@@ -2756,14 +2827,78 @@ fn register_resize_handle_hitboxes(st: &mut SnipSession) {
     let my = r.y + r.height / 2;
 
     let handles = [
-        (ResizeHandle::TopLeft, RECT { left: r.x - out, top: r.y - out, right: r.x + inn, bottom: r.y + inn }),
-        (ResizeHandle::Top, RECT { left: mx - span_x, top: r.y - out, right: mx + span_x, bottom: r.y + inn }),
-        (ResizeHandle::TopRight, RECT { left: r.right() - inn, top: r.y - out, right: r.right() + out, bottom: r.y + inn }),
-        (ResizeHandle::Right, RECT { left: r.right() - inn, top: my - span_y, right: r.right() + out, bottom: my + span_y }),
-        (ResizeHandle::BottomRight, RECT { left: r.right() - inn, top: r.bottom() - inn, right: r.right() + out, bottom: r.bottom() + out }),
-        (ResizeHandle::Bottom, RECT { left: mx - span_x, top: r.bottom() - inn, right: mx + span_x, bottom: r.bottom() + out }),
-        (ResizeHandle::BottomLeft, RECT { left: r.x - out, top: r.bottom() - inn, right: r.x + inn, bottom: r.bottom() + out }),
-        (ResizeHandle::Left, RECT { left: r.x - out, top: my - span_y, right: r.x + inn, bottom: my + span_y }),
+        (
+            ResizeHandle::TopLeft,
+            RECT {
+                left: r.x - out,
+                top: r.y - out,
+                right: r.x + inn,
+                bottom: r.y + inn,
+            },
+        ),
+        (
+            ResizeHandle::Top,
+            RECT {
+                left: mx - span_x,
+                top: r.y - out,
+                right: mx + span_x,
+                bottom: r.y + inn,
+            },
+        ),
+        (
+            ResizeHandle::TopRight,
+            RECT {
+                left: r.right() - inn,
+                top: r.y - out,
+                right: r.right() + out,
+                bottom: r.y + inn,
+            },
+        ),
+        (
+            ResizeHandle::Right,
+            RECT {
+                left: r.right() - inn,
+                top: my - span_y,
+                right: r.right() + out,
+                bottom: my + span_y,
+            },
+        ),
+        (
+            ResizeHandle::BottomRight,
+            RECT {
+                left: r.right() - inn,
+                top: r.bottom() - inn,
+                right: r.right() + out,
+                bottom: r.bottom() + out,
+            },
+        ),
+        (
+            ResizeHandle::Bottom,
+            RECT {
+                left: mx - span_x,
+                top: r.bottom() - inn,
+                right: mx + span_x,
+                bottom: r.bottom() + out,
+            },
+        ),
+        (
+            ResizeHandle::BottomLeft,
+            RECT {
+                left: r.x - out,
+                top: r.bottom() - inn,
+                right: r.x + inn,
+                bottom: r.bottom() + out,
+            },
+        ),
+        (
+            ResizeHandle::Left,
+            RECT {
+                left: r.x - out,
+                top: my - span_y,
+                right: r.x + inn,
+                bottom: my + span_y,
+            },
+        ),
     ];
     for (h, rect) in handles {
         st.buttons.push(UiButton {
@@ -2774,42 +2909,58 @@ fn register_resize_handle_hitboxes(st: &mut SnipSession) {
     }
 }
 
-unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
+unsafe fn paint_editing_toolbars(
+    back_dc: HDC,
+    back_slice: &mut [u8],
+    vw: i32,
+    vh: i32,
+    st: &mut SnipSession,
+) {
     let Some(crop) = st.crop else {
         return;
     };
     let dpi = st.dpi;
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
     let btn_s = scale_px(32, dpi);
-    let gap = scale_px(4, dpi);
-    let pad = scale_px(7, dpi);
-    let sep_w = scale_px(9, dpi);
-    let cap_main_w = scale_px(72, dpi);
-    let cap_drop_w = scale_px(22, dpi);
+    let gap = scale_px(3, dpi);
+    let pad = scale_px(6, dpi);
+    let sep_w = scale_px(11, dpi);
+    let cap_main_w = scale_px(86, dpi);
+    let cap_drop_w = scale_px(24, dpi);
 
-    // Row 1 items (ALL tools directly visible on 1 click — zero hidden shapes!):
-    // [Copiar][v] | Save OCR Pin | Select Pen Highlight Rect Ellipse Arrow Line Text Step Blur Eraser | Undo Redo | Discard
+    // [Copy|v] Save OCR Pin | Select Pen Highlight Rect Ellipse Arrow Line Text Step Blur Eraser | Undo Redo | Trash
     let row1_w = pad * 2
         + cap_main_w
         + cap_drop_w
+        + scale_px(6, dpi)
+        + btn_s * 3
+        + gap * 2
+        + sep_w
+        + btn_s * 11
+        + gap * 10
+        + sep_w
+        + btn_s * 2
         + gap
-        + (btn_s + gap) * 3
-        + sep_w
-        + (btn_s + gap) * 11
-        + sep_w
-        + (btn_s + gap) * 2
         + sep_w
         + btn_s;
     let row1_h = btn_s + pad * 2;
     let show_row2 = !matches!(st.tool, MarkupTool::Select | MarkupTool::Eraser | MarkupTool::Blur);
-    let row2_h = if show_row2 { btn_s + pad * 2 } else { 0 };
-    let stack_h = row1_h + if show_row2 { scale_px(6, dpi) + row2_h } else { 0 };
+    let row2_btn_s = scale_px(28, dpi);
+    let row2_pad = scale_px(5, dpi);
+    let row2_h = if show_row2 {
+        row2_btn_s + row2_pad * 2
+    } else {
+        0
+    };
+    let row_gap = scale_px(8, dpi);
+    let stack_h = row1_h + if show_row2 { row_gap + row2_h } else { 0 };
 
     let desired_x = crop.x + (crop.width - row1_w) / 2;
-    let below_y = crop.bottom() + scale_px(12, dpi);
-    let above_y = crop.y - stack_h - scale_px(12, dpi);
-    let chosen_y = if below_y + stack_h <= st.active_work.bottom() - 6 {
+    let below_y = crop.bottom() + scale_px(14, dpi);
+    let above_y = crop.y - stack_h - scale_px(14, dpi);
+    let chosen_y = if below_y + stack_h <= st.active_work.bottom() - 8 {
         below_y
-    } else if above_y >= st.active_work.y + 6 {
+    } else if above_y >= st.active_work.y + 8 {
         above_y
     } else {
         (st.active_work.bottom() - stack_h - 10).max(st.active_work.y + 8)
@@ -2822,192 +2973,413 @@ unsafe fn paint_editing_toolbars(hdc: HDC, st: &mut SnipSession) {
         right: bx + row1_w,
         bottom: by + row1_h,
     };
-    draw_rounded_box(hdc, bar1_rc, scale_px(12, dpi), rgb(16, 19, 32), rgb(56, 66, 102));
+    let margin = scale_px(20, dpi);
+    let Some(mut hud) = HudCanvas::for_rect(bar1_rc, margin) else {
+        return;
+    };
+    hud.draw_floating_panel(bar1_rc, 12.0 * scale, COL_GLASS_BG);
 
     let mut cx = bx + pad;
     let y0 = by + pad;
+    let btn_r = 7.0 * scale;
 
-    // 1. Primary split button: [ Copiar ][ v ]
+    // 1. Unified Split Primary CTA: [ Copy  Copiar | v ]
     let rc_cap = RECT {
         left: cx,
         top: y0,
         right: cx + cap_main_w,
         bottom: y0 + btn_s,
     };
-    let cap_bg = if st.hover_action == Some(HitAction::CapturePrimary) {
-        rgb(252, 211, 77)
-    } else {
-        theme::ACCENT_GOLD
+    let rc_cap_drop = RECT {
+        left: cx + cap_main_w,
+        top: y0,
+        right: cx + cap_main_w + cap_drop_w,
+        bottom: y0 + btn_s,
     };
-    draw_rounded_box(hdc, rc_cap, scale_px(8, dpi), cap_bg, cap_bg);
-    let font = create_ui_font(scale_px(13, dpi), WEIGHT_BOLD);
-    let old_f = SelectObject(hdc, font);
-    SetTextColor(hdc, theme::INK_ON_ACCENT);
-    let mut cap_txt = rc_cap;
-    draw_text_str(hdc, "Copiar", &mut cap_txt, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, old_f);
-    let _ = DeleteObject(font);
+    let left_fill = if st.hover_action == Some(HitAction::CapturePrimary) {
+        COL_GOLD_HOVER
+    } else {
+        COL_GOLD
+    };
+    let right_fill = if st.open_popup == OpenPopup::CaptureAction
+        || st.hover_action == Some(HitAction::CaptureMenu)
+    {
+        COL_GOLD_HOVER
+    } else {
+        COL_GOLD_SPLIT
+    };
+    hud.draw_split_cta(rc_cap, rc_cap_drop, 8.0 * scale, left_fill, right_fill);
+    hud.draw_icon(
+        RECT {
+            left: rc_cap.left + scale_px(7, dpi),
+            top: rc_cap.top,
+            right: rc_cap.left + scale_px(25, dpi),
+            bottom: rc_cap.bottom,
+        },
+        HudIcon::Copy,
+        COL_INK_ON_GOLD,
+        scale * 0.9,
+    );
+    hud.draw_text(
+        RECT {
+            left: rc_cap.left + scale_px(28, dpi),
+            top: rc_cap.top,
+            right: rc_cap.right - scale_px(4, dpi),
+            bottom: rc_cap.bottom,
+        },
+        "Copiar",
+        scale_px(13, dpi),
+        true,
+        false,
+        COL_INK_ON_GOLD,
+    );
+    hud.draw_icon(rc_cap_drop, HudIcon::CaretDown, COL_INK_ON_GOLD, scale * 0.9);
     st.buttons.push(UiButton {
         rect: rc_cap,
         action: HitAction::CapturePrimary,
-        tooltip: "Copiar captura (Ctrl+C / Enter)",
+        tooltip: "Copiar captura|Ctrl+C",
     });
-    cx += cap_main_w;
-
-    let rc_cap_drop = RECT {
-        left: cx + 1,
-        top: y0,
-        right: cx + cap_drop_w,
-        bottom: y0 + btn_s,
-    };
-    let cap_drop_bg = if st.open_popup == OpenPopup::CaptureAction
-        || st.hover_action == Some(HitAction::CaptureMenu)
-    {
-        rgb(252, 211, 77)
-    } else {
-        theme::ACCENT_AMBER
-    };
-    draw_rounded_box(hdc, rc_cap_drop, scale_px(8, dpi), cap_drop_bg, cap_drop_bg);
-    draw_down_caret(hdc, (rc_cap_drop.left + rc_cap_drop.right) / 2, (rc_cap_drop.top + rc_cap_drop.bottom) / 2, theme::INK_ON_ACCENT, dpi);
     st.buttons.push(UiButton {
         rect: rc_cap_drop,
         action: HitAction::CaptureMenu,
-        tooltip: "Mais acoes: Copiar, Salvar, Salvar como, Pin",
+        tooltip: "Mais a\u{00e7}\u{00f5}es",
     });
-    cx += cap_drop_w + gap;
+    cx += cap_main_w + cap_drop_w + scale_px(6, dpi);
 
-    // 2. Quick Save / OCR Selection / Pin
+    // 2. Quick Output Actions (Save, OCR, Pin) — restrained neutral icons
     let action_btns = [
-        (HitAction::QuickSave, "Salvar PNG (Ctrl+S)", 0u8),
-        (HitAction::OcrSelection, "Extrair texto OCR da selecao", 1u8),
-        (HitAction::PinSelection, "Fixar na tela / Pin (Ctrl+P)", 2u8),
+        (HitAction::QuickSave, HudIcon::Save, "Salvar PNG|Ctrl+S"),
+        (
+            HitAction::OcrSelection,
+            HudIcon::Ocr,
+            "Extrair texto OCR",
+        ),
+        (
+            HitAction::PinSelection,
+            HudIcon::Pin,
+            "Fixar na tela|Ctrl+P",
+        ),
     ];
-    for (act, tip, icon_kind) in action_btns {
-        let rc = RECT { left: cx, top: y0, right: cx + btn_s, bottom: y0 + btn_s };
-        paint_icon_button_bg(hdc, rc, false, st.hover_action == Some(act), false, dpi);
-        match icon_kind {
-            0 => draw_save_icon(hdc, rc, theme::INK_PRIMARY, dpi),
-            1 => draw_ocr_icon(hdc, rc, theme::INK_PRIMARY, dpi),
-            _ => draw_pin_icon(hdc, rc, theme::ACCENT_GOLD, dpi),
+    for (idx, (act, icon, tip)) in action_btns.iter().enumerate() {
+        let rc = RECT {
+            left: cx,
+            top: y0,
+            right: cx + btn_s,
+            bottom: y0 + btn_s,
+        };
+        let hovered = st.hover_action == Some(*act);
+        if hovered {
+            hud.fill_rounded_rect(rc, btn_r, COL_HOVER_BG, None);
         }
-        st.buttons.push(UiButton { rect: rc, action: act, tooltip: tip });
-        cx += btn_s + gap;
+        hud.draw_icon(
+            rc,
+            *icon,
+            if hovered {
+                COL_INK_PRIMARY
+            } else {
+                COL_ICON_IDLE
+            },
+            scale,
+        );
+        st.buttons.push(UiButton {
+            rect: rc,
+            action: *act,
+            tooltip: tip,
+        });
+        cx += btn_s;
+        if idx + 1 < action_btns.len() {
+            cx += gap;
+        }
     }
 
-    draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
+    hud.draw_vsep(
+        cx + sep_w / 2,
+        y0 + scale_px(7, dpi),
+        y0 + btn_s - scale_px(7, dpi),
+    );
     cx += sep_w;
 
-    // 3. Direct drawing & shapes tools (ALL immediately visible — Retangulo, Circulo, Seta, Linha!)
-    let active_stroke_col = rgb(st.stroke_color.r, st.stroke_color.g, st.stroke_color.b);
-    let tools: [(HitAction, bool, &'static str, u8); 11] = [
-        (HitAction::Tool(MarkupTool::Select), st.tool == MarkupTool::Select, "Selecionar / Mover objeto (V)", 0),
-        (HitAction::Tool(MarkupTool::Pen), st.tool == MarkupTool::Pen, "Caneta / Lapis (P)", 1),
-        (HitAction::Tool(MarkupTool::Highlighter), st.tool == MarkupTool::Highlighter, "Marca-texto (H)", 2),
-        (HitAction::Tool(MarkupTool::Rect), st.tool == MarkupTool::Rect, "Retangulo (R)", 3),
-        (HitAction::Tool(MarkupTool::Ellipse), st.tool == MarkupTool::Ellipse, "Circulo / Elipse (O)", 4),
-        (HitAction::Tool(MarkupTool::Arrow), st.tool == MarkupTool::Arrow, "Seta (A)", 5),
-        (HitAction::Tool(MarkupTool::Line), st.tool == MarkupTool::Line, "Linha reta (L)", 6),
-        (HitAction::Tool(MarkupTool::Text), st.tool == MarkupTool::Text, "Texto (T)", 7),
-        (HitAction::Tool(MarkupTool::StepBadge), st.tool == MarkupTool::StepBadge, "Passos numerados 1-2-3 (N)", 8),
-        (HitAction::Tool(MarkupTool::Blur), st.tool == MarkupTool::Blur, "Censurar / Pixelar (B)", 9),
-        (HitAction::Tool(MarkupTool::Eraser), st.tool == MarkupTool::Eraser, "Borracha vetorial (E)", 10),
+    // 3. Markup Tools (11 cohesive monochrome tools; active gets subtle pill + Solar Gold dot)
+    let tools: [(HitAction, bool, HudIcon, &'static str); 11] = [
+        (
+            HitAction::Tool(MarkupTool::Select),
+            st.tool == MarkupTool::Select,
+            HudIcon::SelectCursor,
+            "Mover objeto|V",
+        ),
+        (
+            HitAction::Tool(MarkupTool::Pen),
+            st.tool == MarkupTool::Pen,
+            HudIcon::Pen,
+            "Caneta|P",
+        ),
+        (
+            HitAction::Tool(MarkupTool::Highlighter),
+            st.tool == MarkupTool::Highlighter,
+            HudIcon::Highlighter,
+            "Marca-texto|H",
+        ),
+        (
+            HitAction::Tool(MarkupTool::Rect),
+            st.tool == MarkupTool::Rect,
+            HudIcon::ToolRect,
+            "Ret\u{00e2}ngulo|R",
+        ),
+        (
+            HitAction::Tool(MarkupTool::Ellipse),
+            st.tool == MarkupTool::Ellipse,
+            HudIcon::ToolEllipse,
+            "C\u{00ed}rculo|O",
+        ),
+        (
+            HitAction::Tool(MarkupTool::Arrow),
+            st.tool == MarkupTool::Arrow,
+            HudIcon::ToolArrow,
+            "Seta|A",
+        ),
+        (
+            HitAction::Tool(MarkupTool::Line),
+            st.tool == MarkupTool::Line,
+            HudIcon::ToolLine,
+            "Linha|L",
+        ),
+        (
+            HitAction::Tool(MarkupTool::Text),
+            st.tool == MarkupTool::Text,
+            HudIcon::ToolText,
+            "Texto|T",
+        ),
+        (
+            HitAction::Tool(MarkupTool::StepBadge),
+            st.tool == MarkupTool::StepBadge,
+            HudIcon::ToolStep,
+            "Passos 1-2-3|N",
+        ),
+        (
+            HitAction::Tool(MarkupTool::Blur),
+            st.tool == MarkupTool::Blur,
+            HudIcon::ToolBlur,
+            "Pixelar|B",
+        ),
+        (
+            HitAction::Tool(MarkupTool::Eraser),
+            st.tool == MarkupTool::Eraser,
+            HudIcon::Eraser,
+            "Borracha|E",
+        ),
     ];
-    for (act, active, tip, kind) in tools {
-        let rc = RECT { left: cx, top: y0, right: cx + btn_s, bottom: y0 + btn_s };
-        paint_icon_button_bg(hdc, rc, active, st.hover_action == Some(act), false, dpi);
-        match kind {
-            0 => draw_select_cursor_icon(hdc, rc, theme::INK_PRIMARY, dpi),
-            1 => draw_pen_icon(hdc, rc, active_stroke_col, dpi),
-            2 => draw_highlighter_icon(hdc, rc, rgb(251, 191, 36), dpi),
-            3 => draw_shape_tool_icon(hdc, rc, 0, active_stroke_col, dpi),
-            4 => draw_shape_tool_icon(hdc, rc, 1, active_stroke_col, dpi),
-            5 => draw_shape_tool_icon(hdc, rc, 3, active_stroke_col, dpi),
-            6 => draw_shape_tool_icon(hdc, rc, 2, active_stroke_col, dpi),
-            7 => draw_letter_badge(hdc, rc, "T", theme::INK_PRIMARY, dpi),
-            8 => draw_step_tool_icon(hdc, rc, theme::ACCENT_GOLD, dpi),
-            9 => draw_blur_icon(hdc, rc, theme::INK_PRIMARY, dpi),
-            _ => draw_eraser_icon(hdc, rc, theme::INK_PRIMARY, dpi),
+    for (idx, (act, active, icon, tip)) in tools.iter().enumerate() {
+        let rc = RECT {
+            left: cx,
+            top: y0,
+            right: cx + btn_s,
+            bottom: y0 + btn_s,
+        };
+        let hovered = st.hover_action == Some(*act);
+        if *active {
+            hud.fill_rounded_rect(rc, btn_r, COL_ACTIVE_BG, None);
+        } else if hovered {
+            hud.fill_rounded_rect(rc, btn_r, COL_HOVER_BG, None);
         }
-        st.buttons.push(UiButton { rect: rc, action: act, tooltip: tip });
-        cx += btn_s + gap;
+        let col = if *active {
+            COL_GOLD
+        } else if hovered {
+            COL_INK_PRIMARY
+        } else {
+            COL_ICON_IDLE
+        };
+        hud.draw_icon(rc, *icon, col, scale);
+        if *active {
+            hud.draw_active_dot(rc, COL_GOLD, scale);
+        }
+        st.buttons.push(UiButton {
+            rect: rc,
+            action: *act,
+            tooltip: tip,
+        });
+        cx += btn_s;
+        if idx + 1 < tools.len() {
+            cx += gap;
+        }
     }
 
-    draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
+    hud.draw_vsep(
+        cx + sep_w / 2,
+        y0 + scale_px(7, dpi),
+        y0 + btn_s - scale_px(7, dpi),
+    );
     cx += sep_w;
 
     // 4. Undo / Redo
-    let rc_undo = RECT { left: cx, top: y0, right: cx + btn_s, bottom: y0 + btn_s };
-    paint_icon_button_bg(hdc, rc_undo, false, st.hover_action == Some(HitAction::Undo) && st.doc.can_undo(), false, dpi);
-    draw_undo_redo_icon(hdc, rc_undo, true, if st.doc.can_undo() { theme::INK_PRIMARY } else { theme::INK_FAINT }, dpi);
-    st.buttons.push(UiButton { rect: rc_undo, action: HitAction::Undo, tooltip: "Desfazer (Ctrl+Z)" });
+    let rc_undo = RECT {
+        left: cx,
+        top: y0,
+        right: cx + btn_s,
+        bottom: y0 + btn_s,
+    };
+    let can_undo = st.doc.can_undo();
+    let undo_hover = st.hover_action == Some(HitAction::Undo) && can_undo;
+    if undo_hover {
+        hud.fill_rounded_rect(rc_undo, btn_r, COL_HOVER_BG, None);
+    }
+    hud.draw_icon(
+        rc_undo,
+        HudIcon::Undo,
+        if !can_undo {
+            COL_INK_DISABLED
+        } else if undo_hover {
+            COL_INK_PRIMARY
+        } else {
+            COL_ICON_IDLE
+        },
+        scale,
+    );
+    st.buttons.push(UiButton {
+        rect: rc_undo,
+        action: HitAction::Undo,
+        tooltip: "Desfazer|Ctrl+Z",
+    });
     cx += btn_s + gap;
 
-    let rc_redo = RECT { left: cx, top: y0, right: cx + btn_s, bottom: y0 + btn_s };
-    paint_icon_button_bg(hdc, rc_redo, false, st.hover_action == Some(HitAction::Redo) && st.doc.can_redo(), false, dpi);
-    draw_undo_redo_icon(hdc, rc_redo, false, if st.doc.can_redo() { theme::INK_PRIMARY } else { theme::INK_FAINT }, dpi);
-    st.buttons.push(UiButton { rect: rc_redo, action: HitAction::Redo, tooltip: "Refazer (Ctrl+Y)" });
-    cx += btn_s + gap;
+    let rc_redo = RECT {
+        left: cx,
+        top: y0,
+        right: cx + btn_s,
+        bottom: y0 + btn_s,
+    };
+    let can_redo = st.doc.can_redo();
+    let redo_hover = st.hover_action == Some(HitAction::Redo) && can_redo;
+    if redo_hover {
+        hud.fill_rounded_rect(rc_redo, btn_r, COL_HOVER_BG, None);
+    }
+    hud.draw_icon(
+        rc_redo,
+        HudIcon::Redo,
+        if !can_redo {
+            COL_INK_DISABLED
+        } else if redo_hover {
+            COL_INK_PRIMARY
+        } else {
+            COL_ICON_IDLE
+        },
+        scale,
+    );
+    st.buttons.push(UiButton {
+        rect: rc_redo,
+        action: HitAction::Redo,
+        tooltip: "Refazer|Ctrl+Y",
+    });
+    cx += btn_s;
 
-    draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
+    hud.draw_vsep(
+        cx + sep_w / 2,
+        y0 + scale_px(7, dpi),
+        y0 + btn_s - scale_px(7, dpi),
+    );
     cx += sep_w;
 
-    // 5. Discard (Trash)
-    let rc_trash = RECT { left: cx, top: y0, right: cx + btn_s, bottom: y0 + btn_s };
-    paint_icon_button_bg(hdc, rc_trash, false, st.hover_action == Some(HitAction::Discard), false, dpi);
-    draw_trash_icon(hdc, rc_trash, theme::STATUS_DANGER, dpi);
-    st.buttons.push(UiButton { rect: rc_trash, action: HitAction::Discard, tooltip: "Descartar captura de tela (Esc)" });
+    // 5. Discard (Trash) — muted neutral idle, crimson reveal on hover
+    let rc_trash = RECT {
+        left: cx,
+        top: y0,
+        right: cx + btn_s,
+        bottom: y0 + btn_s,
+    };
+    let trash_hover = st.hover_action == Some(HitAction::Discard);
+    if trash_hover {
+        hud.fill_rounded_rect(rc_trash, btn_r, COL_DANGER_HOVER_BG, None);
+    }
+    hud.draw_icon(
+        rc_trash,
+        HudIcon::Trash,
+        if trash_hover {
+            COL_DANGER
+        } else {
+            COL_INK_SECONDARY
+        },
+        scale,
+    );
+    st.buttons.push(UiButton {
+        rect: rc_trash,
+        action: HitAction::Discard,
+        tooltip: "Descartar|Esc",
+    });
 
-    // Row 2 Inline Style Bar (8 colors + thickness + Preencher/Fundo when applicable)
+    hud.composite_onto_hdc(back_dc, back_slice, vw, vh);
+
+    // Row 2 Inline Style Dock (centered cleanly below Row 1)
     if show_row2 {
-        let r2_y = bar1_rc.bottom + scale_px(6, dpi);
-        paint_inline_style_subbar(hdc, st, bx, r2_y, btn_s, pad, gap, sep_w);
+        let r2_y = bar1_rc.bottom + row_gap;
+        paint_inline_style_subbar(
+            back_dc, back_slice, vw, vh, st, bar1_rc, r2_y, row2_btn_s, row2_pad,
+        );
     }
 
-    // Active Popups (rendered last so they sit above Row 1 & Row 2)
+    // Active Popups (rendered last so they float above Row 1 & Row 2)
     match st.open_popup {
-        OpenPopup::CaptureAction => paint_capture_action_popup(hdc, st, rc_cap),
-        OpenPopup::FillColor => paint_color_popup(hdc, st, true),
-        OpenPopup::StrokeColor => paint_color_popup(hdc, st, false),
+        OpenPopup::CaptureAction => {
+            paint_capture_action_popup(back_dc, back_slice, vw, vh, st, rc_cap)
+        }
+        OpenPopup::FillColor => paint_color_popup(back_dc, back_slice, vw, vh, st, true),
+        OpenPopup::StrokeColor => paint_color_popup(back_dc, back_slice, vw, vh, st, false),
         _ => {}
     }
 }
 
 unsafe fn paint_inline_style_subbar(
-    hdc: HDC,
+    back_dc: HDC,
+    back_slice: &mut [u8],
+    vw: i32,
+    vh: i32,
     st: &mut SnipSession,
-    bx: i32,
+    bar1_rc: RECT,
     by: i32,
     btn_s: i32,
     pad: i32,
-    gap: i32,
-    sep_w: i32,
 ) {
     let dpi = st.dpi;
-    let sw_s = scale_px(24, dpi);
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+    let sw_s = scale_px(22, dpi);
+    let sw_gap = scale_px(5, dpi);
     let size_btn = scale_px(24, dpi);
+    let size_gap = scale_px(3, dpi);
+    let sep_w = scale_px(13, dpi);
     let show_fill = matches!(st.tool, MarkupTool::Rect | MarkupTool::Ellipse);
-    let fill_w = if show_fill { scale_px(108, dpi) + sep_w } else { 0 };
-    let pill_w = if st.tool == MarkupTool::Text { scale_px(68, dpi) + sep_w } else { 0 };
-    let total_w = pad * 2
-        + (sw_s + gap) * (PALETTE_SWATCHES.len() as i32)
-        + sep_w
-        + (size_btn + gap) * 4
-        + fill_w
-        + pill_w;
+    let fill_pill_w = scale_px(108, dpi);
+    let text_pill_w = scale_px(64, dpi);
+
+    let swatches_w =
+        sw_s * (PALETTE_SWATCHES.len() as i32) + sw_gap * (PALETTE_SWATCHES.len() as i32 - 1);
+    let sizes_w = size_btn * 4 + size_gap * 3;
+    let extra_w = if show_fill {
+        sep_w + fill_pill_w
+    } else if st.tool == MarkupTool::Text {
+        sep_w + text_pill_w
+    } else {
+        0
+    };
+    let total_w = pad * 2 + swatches_w + sep_w + sizes_w + extra_w;
+    let total_h = btn_s + pad * 2;
+    let center_x = (bar1_rc.left + bar1_rc.right - total_w) / 2;
+    let (bx, by_clamped) = st.active_work.clamp_rect(center_x, by, total_w, total_h);
 
     let bar_rc = RECT {
         left: bx,
-        top: by,
+        top: by_clamped,
         right: bx + total_w,
-        bottom: by + btn_s + pad * 2,
+        bottom: by_clamped + total_h,
     };
-    draw_rounded_box(hdc, bar_rc, scale_px(12, dpi), rgb(16, 19, 32), rgb(56, 66, 102));
+    let margin = scale_px(18, dpi);
+    let Some(mut hud) = HudCanvas::for_rect(bar_rc, margin) else {
+        return;
+    };
+    hud.draw_floating_panel(bar_rc, 10.0 * scale, COL_GLASS_BG);
 
     let mut cx = bx + pad;
-    let y0 = by + pad;
+    let y0 = by_clamped + pad;
     let sw_top = y0 + (btn_s - sw_s) / 2;
 
-    for (idx, (_, col)) in PALETTE_SWATCHES.iter().enumerate() {
+    for (idx, (name, col)) in PALETTE_SWATCHES.iter().enumerate() {
         let rc = RECT {
             left: cx,
             top: sw_top,
@@ -3016,165 +3388,207 @@ unsafe fn paint_inline_style_subbar(
         };
         let active = st.stroke_color == *col;
         let hovered = st.hover_action == Some(HitAction::PickInlineColor(idx));
-        let border = if active {
-            theme::ACCENT_GOLD
-        } else if hovered {
-            rgb(248, 250, 252)
-        } else {
-            rgb(52, 60, 88)
-        };
-        draw_rounded_box(hdc, rc, scale_px(12, dpi), rgb(col.r, col.g, col.b), border);
-        if active {
-            let inner = RECT {
-                left: rc.left + 3,
-                top: rc.top + 3,
-                right: rc.right - 3,
-                bottom: rc.bottom - 3,
-            };
-            let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            let p = CreatePen(PS_SOLID, 2, rgb(255, 255, 255));
-            let old_p = SelectObject(hdc, p);
-            let _ = Ellipse(hdc, inner.left, inner.top, inner.right, inner.bottom);
-            SelectObject(hdc, old_p);
-            SelectObject(hdc, old_b);
-            let _ = DeleteObject(p);
-        }
+        hud.draw_color_swatch(rc, (col.r, col.g, col.b), active, hovered, scale);
         st.buttons.push(UiButton {
             rect: rc,
             action: HitAction::PickInlineColor(idx),
-            tooltip: PALETTE_SWATCHES[idx].0,
+            tooltip: name,
         });
-        cx += sw_s + gap;
+        cx += sw_s;
+        if idx + 1 < PALETTE_SWATCHES.len() {
+            cx += sw_gap;
+        }
     }
 
-    draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
+    hud.draw_vsep(
+        cx + sep_w / 2,
+        y0 + scale_px(5, dpi),
+        y0 + btn_s - scale_px(5, dpi),
+    );
     cx += sep_w;
 
-    cx = paint_thickness_pills(hdc, st, cx, y0, size_btn, btn_s, gap);
+    // 4 smooth thickness dots
+    let size_top = y0 + (btn_s - size_btn) / 2;
+    let dot_radii = [2.2f32, 3.3, 4.6, 6.0];
+    for (idx, rad) in dot_radii.iter().enumerate() {
+        let rc = RECT {
+            left: cx,
+            top: size_top,
+            right: cx + size_btn,
+            bottom: size_top + size_btn,
+        };
+        let active = st.stroke_size_idx == idx;
+        let hovered = st.hover_action == Some(HitAction::PickStrokeSize(idx));
+        if active {
+            hud.fill_rounded_rect(rc, 6.0 * scale, COL_ACTIVE_BG, None);
+        } else if hovered {
+            hud.fill_rounded_rect(rc, 6.0 * scale, COL_HOVER_BG, None);
+        }
+        let dot_col = if active {
+            COL_GOLD
+        } else if hovered {
+            COL_INK_PRIMARY
+        } else {
+            COL_ICON_IDLE
+        };
+        hud.draw_circle_dot(
+            (rc.left + rc.right) / 2,
+            (rc.top + rc.bottom) / 2,
+            rad * scale,
+            dot_col,
+        );
+        st.buttons.push(UiButton {
+            rect: rc,
+            action: HitAction::PickStrokeSize(idx),
+            tooltip: "Espessura|Scroll",
+        });
+        cx += size_btn;
+        if idx + 1 < dot_radii.len() {
+            cx += size_gap;
+        }
+    }
 
     if show_fill {
-        draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
+        hud.draw_vsep(
+            cx + sep_w / 2,
+            y0 + scale_px(5, dpi),
+            y0 + btn_s - scale_px(5, dpi),
+        );
         cx += sep_w;
         let rc_fill = RECT {
             left: cx,
             top: y0,
-            right: cx + scale_px(108, dpi),
+            right: cx + fill_pill_w,
             bottom: y0 + btn_s,
         };
-        paint_icon_button_bg(
-            hdc,
-            rc_fill,
-            st.open_popup == OpenPopup::FillColor,
-            st.hover_action == Some(HitAction::OpenFillMenu),
+        let open = st.open_popup == OpenPopup::FillColor;
+        let hovered = st.hover_action == Some(HitAction::OpenFillMenu);
+        if open {
+            hud.fill_rounded_rect(rc_fill, 7.0 * scale, COL_ACTIVE_BG, Some(COL_BORDER));
+        } else if hovered {
+            hud.fill_rounded_rect(rc_fill, 7.0 * scale, COL_HOVER_BG, None);
+        }
+        let icon_cx = rc_fill.left + scale_px(14, dpi);
+        let icon_cy = (rc_fill.top + rc_fill.bottom) / 2;
+        match st.fill_color {
+            Some(c) => {
+                hud.draw_circle_dot(icon_cx, icon_cy, 5.5 * scale, (c.r, c.g, c.b, 255));
+            }
+            None => {
+                hud.draw_slash_circle(icon_cx, icon_cy, 5.5 * scale, COL_INK_SECONDARY, scale);
+            }
+        }
+        hud.draw_text(
+            RECT {
+                left: rc_fill.left + scale_px(26, dpi),
+                top: rc_fill.top,
+                right: rc_fill.right - scale_px(18, dpi),
+                bottom: rc_fill.bottom,
+            },
+            "Preencher",
+            scale_px(13, dpi),
             false,
-            dpi,
+            false,
+            COL_INK_PRIMARY,
         );
-        draw_color_dropdown_label(hdc, rc_fill, "Preencher", st.fill_color, dpi);
+        hud.draw_icon(
+            RECT {
+                left: rc_fill.right - scale_px(18, dpi),
+                top: rc_fill.top,
+                right: rc_fill.right - scale_px(4, dpi),
+                bottom: rc_fill.bottom,
+            },
+            HudIcon::CaretDown,
+            COL_INK_MUTED,
+            scale * 0.85,
+        );
         st.buttons.push(UiButton {
             rect: rc_fill,
             action: HitAction::OpenFillMenu,
-            tooltip: "Cor de preenchimento da forma",
+            tooltip: "Cor de preenchimento",
         });
     }
 
     if st.tool == MarkupTool::Text {
-        draw_vsep(hdc, cx + sep_w / 2 - gap / 2, y0 + scale_px(6, dpi), y0 + btn_s - scale_px(6, dpi));
+        hud.draw_vsep(
+            cx + sep_w / 2,
+            y0 + scale_px(5, dpi),
+            y0 + btn_s - scale_px(5, dpi),
+        );
         cx += sep_w;
         let rc_pill = RECT {
             left: cx,
-            top: y0 + scale_px(3, dpi),
-            right: cx + scale_px(64, dpi),
-            bottom: y0 + btn_s - scale_px(3, dpi),
+            top: y0,
+            right: cx + text_pill_w,
+            bottom: y0 + btn_s,
         };
-        paint_icon_button_bg(
-            hdc,
+        let hovered = st.hover_action == Some(HitAction::ToggleTextPill);
+        if st.text_pill_bg {
+            hud.fill_rounded_rect(rc_pill, 7.0 * scale, COL_ACTIVE_BG, Some(COL_BORDER));
+        } else if hovered {
+            hud.fill_rounded_rect(rc_pill, 7.0 * scale, COL_HOVER_BG, None);
+        }
+        hud.draw_text(
             rc_pill,
-            st.text_pill_bg,
-            st.hover_action == Some(HitAction::ToggleTextPill),
+            "Fundo",
+            scale_px(13, dpi),
             false,
-            dpi,
+            true,
+            if st.text_pill_bg {
+                COL_GOLD
+            } else {
+                COL_ICON_IDLE
+            },
         );
-        let font = create_ui_font(scale_px(12, dpi), WEIGHT_SEMIBOLD);
-        let old_f = SelectObject(hdc, font);
-        SetTextColor(hdc, theme::INK_PRIMARY);
-        let mut tr = rc_pill;
-        draw_text_str(hdc, "Fundo", &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(hdc, old_f);
-        let _ = DeleteObject(font);
         st.buttons.push(UiButton {
             rect: rc_pill,
             action: HitAction::ToggleTextPill,
-            tooltip: "Ativar/desativar fundo escuro no texto",
+            tooltip: "Fundo escuro no texto",
         });
     }
+
+    hud.composite_onto_hdc(back_dc, back_slice, vw, vh);
 }
 
-unsafe fn paint_thickness_pills(
-    hdc: HDC,
+unsafe fn paint_capture_action_popup(
+    back_dc: HDC,
+    back_slice: &mut [u8],
+    vw: i32,
+    vh: i32,
     st: &mut SnipSession,
-    mut cx: i32,
-    y0: i32,
-    size_btn: i32,
-    btn_s: i32,
-    gap: i32,
-) -> i32 {
+    anchor: RECT,
+) {
     let dpi = st.dpi;
-    let top = y0 + (btn_s - size_btn) / 2;
-    let dots = [scale_px(3, dpi), scale_px(5, dpi), scale_px(7, dpi), scale_px(10, dpi)];
-    for (idx, dot_d) in dots.iter().enumerate() {
-        let rc = RECT {
-            left: cx,
-            top,
-            right: cx + size_btn,
-            bottom: top + size_btn,
-        };
-        let active = st.stroke_size_idx == idx;
-        paint_icon_button_bg(
-            hdc,
-            rc,
-            active,
-            st.hover_action == Some(HitAction::PickStrokeSize(idx)),
-            false,
-            dpi,
-        );
-        let mid_x = (rc.left + rc.right) / 2;
-        let mid_y = (rc.top + rc.bottom) / 2;
-        let r = (*dot_d / 2).max(2);
-        let b = CreateSolidBrush(if active { theme::ACCENT_GOLD } else { theme::INK_PRIMARY });
-        let p = CreatePen(PS_SOLID, 1, if active { theme::ACCENT_GOLD } else { theme::INK_PRIMARY });
-        let ob = SelectObject(hdc, b);
-        let op = SelectObject(hdc, p);
-        let _ = Ellipse(hdc, mid_x - r, mid_y - r, mid_x + r, mid_y + r);
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        let _ = DeleteObject(b);
-        let _ = DeleteObject(p);
-        st.buttons.push(UiButton {
-            rect: rc,
-            action: HitAction::PickStrokeSize(idx),
-            tooltip: "Espessura do traco (ou roda do mouse)",
-        });
-        cx += size_btn + gap;
-    }
-    cx
-}
-
-unsafe fn paint_capture_action_popup(hdc: HDC, st: &mut SnipSession, anchor: RECT) {
-    let dpi = st.dpi;
-    let item_h = scale_px(34, dpi);
-    let w = scale_px(214, dpi);
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+    let item_h = scale_px(32, dpi);
+    let w = scale_px(252, dpi);
     let pad = scale_px(6, dpi);
     let items = [
-        (HitAction::ActionCopy, "Copiar (Ctrl+C)"),
-        (HitAction::ActionSaveQuick, "Salvar em Capturas (Ctrl+S)"),
-        (HitAction::ActionSaveAs, "Salvar como... (Ctrl+Shift+S)"),
-        (HitAction::ActionPin, "Fixar na tela / Pin (Ctrl+P)"),
+        (HitAction::ActionCopy, HudIcon::Copy, "Copiar", "Ctrl+C"),
+        (
+            HitAction::ActionSaveQuick,
+            HudIcon::Save,
+            "Salvar em Capturas",
+            "Ctrl+S",
+        ),
+        (
+            HitAction::ActionSaveAs,
+            HudIcon::Save,
+            "Salvar como...",
+            "Ctrl+Shift+S",
+        ),
+        (
+            HitAction::ActionPin,
+            HudIcon::Pin,
+            "Fixar na tela",
+            "Ctrl+P",
+        ),
     ];
     let h = pad * 2 + item_h * (items.len() as i32);
-    let top = if anchor.bottom + 6 + h <= st.active_work.bottom() {
-        anchor.bottom + 6
+    let top = if anchor.bottom + scale_px(8, dpi) + h <= st.active_work.bottom() {
+        anchor.bottom + scale_px(8, dpi)
     } else {
-        (anchor.top - h - 6).max(st.active_work.y + 4)
+        (anchor.top - h - scale_px(8, dpi)).max(st.active_work.y + 4)
     };
     let (px, py) = st.active_work.clamp_rect(anchor.left, top, w, h);
     let box_rc = RECT {
@@ -3183,37 +3597,86 @@ unsafe fn paint_capture_action_popup(hdc: HDC, st: &mut SnipSession, anchor: REC
         right: px + w,
         bottom: py + h,
     };
-    draw_rounded_box(hdc, box_rc, scale_px(10, dpi), rgb(20, 24, 38), rgb(64, 76, 114));
 
-    let font = create_ui_font(scale_px(13, dpi), WEIGHT_SEMIBOLD);
-    let old_f = SelectObject(hdc, font);
-    for (i, (act, label)) in items.iter().enumerate() {
+    let margin = scale_px(20, dpi);
+    let Some(mut hud) = HudCanvas::for_rect(box_rc, margin) else {
+        return;
+    };
+    hud.draw_floating_panel(box_rc, 10.0 * scale, COL_POPUP_BG);
+
+    let font_px = scale_px(13, dpi);
+    let hint_px = scale_px(11, dpi);
+    for (i, (act, icon, label, shortcut)) in items.iter().enumerate() {
         let ry = py + pad + (i as i32) * item_h;
         let rc = RECT {
             left: px + pad,
             top: ry,
             right: px + w - pad,
-            bottom: ry + item_h - 2,
+            bottom: ry + item_h - scale_px(2, dpi),
         };
-        if st.hover_action == Some(*act) {
-            draw_rounded_box(hdc, rc, scale_px(6, dpi), rgb(40, 48, 76), rgb(40, 48, 76));
+        let hovered = st.hover_action == Some(*act);
+        if hovered {
+            hud.fill_rounded_rect(rc, 7.0 * scale, COL_HOVER_BG, None);
         }
-        SetTextColor(hdc, theme::INK_PRIMARY);
-        let mut tr = RECT {
-            left: rc.left + scale_px(10, dpi),
-            top: rc.top,
-            right: rc.right - scale_px(8, dpi),
-            bottom: rc.bottom,
-        };
-        draw_text_str(hdc, label, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        st.buttons.push(UiButton { rect: rc, action: *act, tooltip: "" });
+        hud.draw_icon(
+            RECT {
+                left: rc.left + scale_px(7, dpi),
+                top: rc.top,
+                right: rc.left + scale_px(25, dpi),
+                bottom: rc.bottom,
+            },
+            *icon,
+            if hovered {
+                COL_GOLD
+            } else {
+                COL_ICON_IDLE
+            },
+            scale * 0.9,
+        );
+        hud.draw_text(
+            RECT {
+                left: rc.left + scale_px(30, dpi),
+                top: rc.top,
+                right: rc.right - scale_px(78, dpi),
+                bottom: rc.bottom,
+            },
+            label,
+            font_px,
+            false,
+            false,
+            COL_INK_PRIMARY,
+        );
+        hud.draw_mono_right(
+            RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right - scale_px(10, dpi),
+                bottom: rc.bottom,
+            },
+            shortcut,
+            hint_px,
+            COL_INK_MUTED,
+        );
+        st.buttons.push(UiButton {
+            rect: rc,
+            action: *act,
+            tooltip: "",
+        });
     }
-    SelectObject(hdc, old_f);
-    let _ = DeleteObject(font);
+
+    hud.composite_onto_hdc(back_dc, back_slice, vw, vh);
 }
 
-unsafe fn paint_color_popup(hdc: HDC, st: &mut SnipSession, is_fill: bool) {
+unsafe fn paint_color_popup(
+    back_dc: HDC,
+    back_slice: &mut [u8],
+    vw: i32,
+    vh: i32,
+    st: &mut SnipSession,
+    is_fill: bool,
+) {
     let dpi = st.dpi;
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
     let target_action = if is_fill {
         HitAction::OpenFillMenu
     } else {
@@ -3228,20 +3691,25 @@ unsafe fn paint_color_popup(hdc: HDC, st: &mut SnipSession, is_fill: bool) {
             left: st.active_work.x + 120,
             top: st.active_work.y + 120,
             right: st.active_work.x + 220,
-            bottom: st.active_work.y + 154,
+            bottom: st.active_work.y + 150,
         });
 
-    let sw = scale_px(28, dpi);
-    let gap = scale_px(6, dpi);
+    let sw = scale_px(26, dpi);
+    let gap = scale_px(8, dpi);
     let pad = scale_px(10, dpi);
+    let none_h = if is_fill { scale_px(30, dpi) + gap } else { 0 };
     let cols = 4i32;
-    let rows = if is_fill { 3i32 } else { 2i32 };
-    let w = pad * 2 + cols * sw + (cols - 1) * gap;
-    let h = pad * 2 + rows * sw + (rows - 1) * gap;
-    let top = if anchor.bottom + 6 + h <= st.active_work.bottom() {
-        anchor.bottom + 6
+    let grid_rows = 2i32;
+    let w = (pad * 2 + cols * sw + (cols - 1) * gap).max(if is_fill {
+        scale_px(176, dpi)
     } else {
-        (anchor.top - h - 6).max(st.active_work.y + 4)
+        0
+    });
+    let h = pad * 2 + none_h + grid_rows * sw + (grid_rows - 1) * gap;
+    let top = if anchor.bottom + scale_px(8, dpi) + h <= st.active_work.bottom() {
+        anchor.bottom + scale_px(8, dpi)
+    } else {
+        (anchor.top - h - scale_px(8, dpi)).max(st.active_work.y + 4)
     };
     let (px, py) = st.active_work.clamp_rect(anchor.left, top, w, h);
     let box_rc = RECT {
@@ -3250,45 +3718,75 @@ unsafe fn paint_color_popup(hdc: HDC, st: &mut SnipSession, is_fill: bool) {
         right: px + w,
         bottom: py + h,
     };
-    draw_rounded_box(hdc, box_rc, scale_px(10, dpi), rgb(20, 24, 38), rgb(64, 76, 114));
 
-    let mut row_start = 0i32;
+    let margin = scale_px(20, dpi);
+    let Some(mut hud) = HudCanvas::for_rect(box_rc, margin) else {
+        return;
+    };
+    hud.draw_floating_panel(box_rc, 10.0 * scale, COL_POPUP_BG);
+
+    let grid_top = py + pad + none_h;
     if is_fill {
         let none_rc = RECT {
             left: px + pad,
             top: py + pad,
             right: px + w - pad,
-            bottom: py + pad + sw,
+            bottom: py + pad + scale_px(30, dpi),
         };
         let active = st.fill_color.is_none();
-        paint_icon_button_bg(
-            hdc,
-            none_rc,
-            active,
-            st.hover_action == Some(HitAction::PickFillNone),
-            false,
-            dpi,
+        let hovered = st.hover_action == Some(HitAction::PickFillNone);
+        if hovered {
+            hud.fill_rounded_rect(none_rc, 7.0 * scale, COL_HOVER_BG, None);
+        } else if active {
+            hud.fill_rounded_rect(none_rc, 7.0 * scale, COL_ACTIVE_BG, None);
+        }
+        hud.draw_slash_circle(
+            none_rc.left + scale_px(14, dpi),
+            (none_rc.top + none_rc.bottom) / 2,
+            5.5 * scale,
+            if active { COL_GOLD } else { COL_INK_SECONDARY },
+            scale,
         );
-        let font = create_ui_font(scale_px(12, dpi), WEIGHT_SEMIBOLD);
-        let old_f = SelectObject(hdc, font);
-        SetTextColor(hdc, theme::INK_PRIMARY);
-        let mut tr = none_rc;
-        draw_text_str(hdc, "Sem preenchimento", &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(hdc, old_f);
-        let _ = DeleteObject(font);
+        hud.draw_text(
+            RECT {
+                left: none_rc.left + scale_px(26, dpi),
+                top: none_rc.top,
+                right: none_rc.right - scale_px(22, dpi),
+                bottom: none_rc.bottom,
+            },
+            "Sem fundo",
+            scale_px(13, dpi),
+            false,
+            false,
+            COL_INK_PRIMARY,
+        );
+        if active {
+            hud.draw_icon(
+                RECT {
+                    left: none_rc.right - scale_px(22, dpi),
+                    top: none_rc.top,
+                    right: none_rc.right - scale_px(6, dpi),
+                    bottom: none_rc.bottom,
+                },
+                HudIcon::Check,
+                COL_GOLD,
+                scale * 0.8,
+            );
+        }
         st.buttons.push(UiButton {
             rect: none_rc,
             action: HitAction::PickFillNone,
             tooltip: "",
         });
-        row_start = 1;
     }
 
+    let grid_w = cols * sw + (cols - 1) * gap;
+    let grid_left = px + (w - grid_w) / 2;
     for (idx, (_, col)) in PALETTE_SWATCHES.iter().enumerate() {
-        let r = row_start + (idx as i32) / cols;
+        let r = (idx as i32) / cols;
         let c = (idx as i32) % cols;
-        let sx = px + pad + c * (sw + gap);
-        let sy = py + pad + r * (sw + gap);
+        let sx = grid_left + c * (sw + gap);
+        let sy = grid_top + r * (sw + gap);
         let rc = RECT {
             left: sx,
             top: sy,
@@ -3301,32 +3799,65 @@ unsafe fn paint_color_popup(hdc: HDC, st: &mut SnipSession, is_fill: bool) {
             HitAction::PickStrokeColor(idx)
         };
         let selected = if is_fill {
-            st.fill_color.map(|fc| fc.r == col.r && fc.g == col.g && fc.b == col.b).unwrap_or(false)
+            st.fill_color
+                .map(|fc| fc.r == col.r && fc.g == col.g && fc.b == col.b)
+                .unwrap_or(false)
         } else {
             st.stroke_color == *col
         };
-        let border = if selected {
-            theme::ACCENT_GOLD
-        } else if st.hover_action == Some(act) {
-            rgb(248, 250, 252)
-        } else {
-            rgb(54, 62, 92)
-        };
-        draw_rounded_box(hdc, rc, scale_px(8, dpi), rgb(col.r, col.g, col.b), border);
-        st.buttons.push(UiButton { rect: rc, action: act, tooltip: "" });
+        let hovered = st.hover_action == Some(act);
+        hud.draw_color_swatch(rc, (col.r, col.g, col.b), selected, hovered, scale);
+        st.buttons.push(UiButton {
+            rect: rc,
+            action: act,
+            tooltip: "",
+        });
     }
+
+    hud.composite_onto_hdc(back_dc, back_slice, vw, vh);
 }
 
-unsafe fn paint_tooltip(hdc: HDC, anchor: RECT, text: &str, work: VirtualRect, dpi: u32) {
-    let font = create_ui_font(scale_px(12, dpi), WEIGHT_NORMAL);
-    let old_f = SelectObject(hdc, font);
-    let w = scale_px(text.chars().count() as i32 * 7 + 20, dpi).clamp(scale_px(76, dpi), scale_px(290, dpi));
-    let h = scale_px(26, dpi);
+unsafe fn paint_tooltip(
+    back_dc: HDC,
+    back_slice: &mut [u8],
+    vw: i32,
+    vh: i32,
+    anchor: RECT,
+    raw_text: &str,
+    work: VirtualRect,
+    dpi: u32,
+    prefer_above: bool,
+) {
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+    let (label, kbd) = match raw_text.split_once('|') {
+        Some((l, k)) => (l, Some(k)),
+        None => (raw_text, None),
+    };
+    let font_px = scale_px(13, dpi);
+    let kbd_px = scale_px(11, dpi);
+    let pad_x = scale_px(10, dpi);
+    let label_w = measure_hud_text_on_dc(back_dc, label, font_px, false);
+    let (kbd_w, kbd_gap) = match kbd {
+        Some(k) => (
+            measure_mono_text_on_dc(back_dc, k, kbd_px, true) + scale_px(12, dpi),
+            scale_px(7, dpi),
+        ),
+        None => (0, 0),
+    };
+    let w = (pad_x * 2 + label_w + kbd_gap + kbd_w).clamp(scale_px(56, dpi), scale_px(320, dpi));
+    let h = scale_px(28, dpi);
+    let gap = scale_px(10, dpi);
     let desired_x = (anchor.left + anchor.right - w) / 2;
-    let desired_y = if anchor.bottom + 8 + h <= work.bottom() {
-        anchor.bottom + 8
+    let desired_y = if prefer_above {
+        if anchor.top - gap - h >= work.y + 4 {
+            anchor.top - gap - h
+        } else {
+            anchor.bottom + gap
+        }
+    } else if anchor.bottom + gap + h <= work.bottom() - 4 {
+        anchor.bottom + gap
     } else {
-        anchor.top - h - 8
+        anchor.top - gap - h
     };
     let (tx, ty) = work.clamp_rect(desired_x, desired_y, w, h);
     let rc = RECT {
@@ -3335,420 +3866,119 @@ unsafe fn paint_tooltip(hdc: HDC, anchor: RECT, text: &str, work: VirtualRect, d
         right: tx + w,
         bottom: ty + h,
     };
-    draw_rounded_box(hdc, rc, scale_px(7, dpi), rgb(24, 28, 44), rgb(64, 74, 110));
-    SetTextColor(hdc, theme::INK_PRIMARY);
-    let mut tr = rc;
-    draw_text_str(hdc, text, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, old_f);
-    let _ = DeleteObject(font);
-}
 
-// ============================================================================
-// Crisp Vector GDI Icon Helpers (Zero Image Assets, Per-Monitor DPI Sharp)
-// ============================================================================
-
-unsafe fn paint_icon_button_bg(
-    hdc: HDC,
-    rc: RECT,
-    active: bool,
-    hovered: bool,
-    accent_fill_when_active: bool,
-    dpi: u32,
-) {
-    let (bg, border) = if active {
-        if accent_fill_when_active {
-            (theme::ACCENT_GOLD, rgb(253, 224, 71))
-        } else {
-            (theme::ACCENT_GOLD_MUTED, theme::ACCENT_GOLD)
-        }
-    } else if hovered {
-        (theme::BG_HOVER, theme::BORDER_STRONG)
-    } else {
+    let margin = scale_px(16, dpi);
+    let Some(mut hud) = HudCanvas::for_rect(rc, margin) else {
         return;
     };
-    draw_rounded_box(hdc, rc, scale_px(8, dpi), bg, border);
-}
+    hud.draw_floating_panel(rc, 8.0 * scale, COL_POPUP_BG);
 
-unsafe fn draw_vsep(hdc: HDC, x: i32, y1: i32, y2: i32) {
-    let pen = CreatePen(PS_SOLID, 1, rgb(46, 54, 84));
-    let op = SelectObject(hdc, pen);
-    let _ = MoveToEx(hdc, x, y1, None);
-    let _ = LineTo(hdc, x, y2);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_down_caret(hdc: HDC, cx: i32, cy: i32, col: COLORREF, dpi: u32) {
-    let d = scale_px(3, dpi).max(2);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    let _ = MoveToEx(hdc, cx - d, cy - d / 2, None);
-    let _ = LineTo(hdc, cx, cy + d / 2 + 1);
-    let _ = LineTo(hdc, cx + d + 1, cy - d / 2);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_capture_shape_icon(hdc: HDC, rc: RECT, shape: CaptureShape, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(7, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    match shape {
-        CaptureShape::Rectangle => {
-            let _ = Rectangle(hdc, cx - s, cy - s + 1, cx + s, cy + s - 1);
-        }
-        CaptureShape::Window => {
-            let _ = Rectangle(hdc, cx - s, cy - s + 1, cx + s, cy + s - 1);
-            let _ = MoveToEx(hdc, cx - s, cy - s + scale_px(5, dpi), None);
-            let _ = LineTo(hdc, cx + s, cy - s + scale_px(5, dpi));
-        }
-        CaptureShape::FullScreen => {
-            let a = scale_px(4, dpi);
-            let _ = MoveToEx(hdc, cx - s, cy - s + a, None);
-            let _ = LineTo(hdc, cx - s, cy - s);
-            let _ = LineTo(hdc, cx - s + a, cy - s);
-            let _ = MoveToEx(hdc, cx + s - a, cy - s, None);
-            let _ = LineTo(hdc, cx + s, cy - s);
-            let _ = LineTo(hdc, cx + s, cy - s + a);
-            let _ = MoveToEx(hdc, cx - s, cy + s - a, None);
-            let _ = LineTo(hdc, cx - s, cy + s);
-            let _ = LineTo(hdc, cx - s + a, cy + s);
-            let _ = MoveToEx(hdc, cx + s - a, cy + s, None);
-            let _ = LineTo(hdc, cx + s, cy + s);
-            let _ = LineTo(hdc, cx + s, cy + s - a);
-        }
-        CaptureShape::Freeform => {
-            let _ = Ellipse(hdc, cx - s, cy - s, cx + s, cy + s);
-        }
-    }
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_quick_markup_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(7, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = RoundRect(hdc, cx - s, cy - s, cx + s, cy + s, 4, 4);
-    let _ = MoveToEx(hdc, cx - s + 3, cy + s - 3, None);
-    let _ = LineTo(hdc, cx + s - 2, cy - s + 3);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_ocr_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(7, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    // Corner brackets + 3 text lines
-    let _ = MoveToEx(hdc, cx - s, cy - s + 4, None);
-    let _ = LineTo(hdc, cx - s, cy - s);
-    let _ = LineTo(hdc, cx - s + 4, cy - s);
-    let _ = MoveToEx(hdc, cx + s - 4, cy - s, None);
-    let _ = LineTo(hdc, cx + s, cy - s);
-    let _ = LineTo(hdc, cx + s, cy - s + 4);
-    let _ = MoveToEx(hdc, cx - s, cy + s - 4, None);
-    let _ = LineTo(hdc, cx - s, cy + s);
-    let _ = LineTo(hdc, cx - s + 4, cy + s);
-    let _ = MoveToEx(hdc, cx + s - 4, cy + s, None);
-    let _ = LineTo(hdc, cx + s, cy + s);
-    let _ = LineTo(hdc, cx + s, cy + s - 4);
-    for dy in [-3, 0, 3] {
-        let _ = MoveToEx(hdc, cx - 3, cy + dy, None);
-        let _ = LineTo(hdc, cx + 4, cy + dy);
-    }
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_save_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(7, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = Rectangle(hdc, cx - s, cy - s, cx + s, cy + s);
-    let _ = Rectangle(hdc, cx - s + 3, cy - s, cx + s - 3, cy - 1);
-    let _ = Rectangle(hdc, cx - s + 3, cy + 2, cx + s - 3, cy + s);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_pin_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(6, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    let _ = MoveToEx(hdc, cx - s + 2, cy - s, None);
-    let _ = LineTo(hdc, cx + s - 2, cy - s);
-    let _ = MoveToEx(hdc, cx, cy - s, None);
-    let _ = LineTo(hdc, cx, cy + 1);
-    let _ = MoveToEx(hdc, cx - s + 1, cy + 1, None);
-    let _ = LineTo(hdc, cx + s - 1, cy + 1);
-    let _ = MoveToEx(hdc, cx, cy + 1, None);
-    let _ = LineTo(hdc, cx, cy + s + 1);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_select_cursor_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(6, dpi).max(5);
-    let pts = [
-        POINT { x: cx - s + 2, y: cy - s },
-        POINT { x: cx - s + 2, y: cy + s },
-        POINT { x: cx, y: cy + 2 },
-        POINT { x: cx + s, y: cy + 2 },
-    ];
-    let pen = CreatePen(PS_SOLID, 1, col);
-    let br = CreateSolidBrush(col);
-    let op = SelectObject(hdc, pen);
-    let ob = SelectObject(hdc, br);
-    let _ = Polygon(hdc, &pts);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(br);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_pen_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(7, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(2), col);
-    let op = SelectObject(hdc, pen);
-    let _ = MoveToEx(hdc, cx - s + 1, cy + s - 1, None);
-    let _ = LineTo(hdc, cx + s - 1, cy - s + 1);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-
-    let tip = CreatePen(PS_SOLID, 1, theme::INK_PRIMARY);
-    let op2 = SelectObject(hdc, tip);
-    let _ = MoveToEx(hdc, cx - s, cy + s, None);
-    let _ = LineTo(hdc, cx - s + 3, cy + s - 3);
-    SelectObject(hdc, op2);
-    let _ = DeleteObject(tip);
-}
-
-unsafe fn draw_highlighter_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(6, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(4, dpi).max(3), col);
-    let op = SelectObject(hdc, pen);
-    let _ = MoveToEx(hdc, cx - s + 1, cy + s - 2, None);
-    let _ = LineTo(hdc, cx + s - 2, cy - s + 2);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_eraser_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(6, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = RoundRect(hdc, cx - s, cy - s + 2, cx + s, cy + s - 1, 4, 4);
-    let _ = MoveToEx(hdc, cx - 1, cy - s + 2, None);
-    let _ = LineTo(hdc, cx - 1, cy + s - 1);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_shape_tool_icon(hdc: HDC, rc: RECT, kind: u8, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(6, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    match kind {
-        0 => {
-            let _ = Rectangle(hdc, cx - s, cy - s + 1, cx + s, cy + s - 1);
-        }
-        1 => {
-            let _ = Ellipse(hdc, cx - s, cy - s, cx + s, cy + s);
-        }
-        2 => {
-            let _ = MoveToEx(hdc, cx - s, cy + s, None);
-            let _ = LineTo(hdc, cx + s, cy - s);
-        }
-        _ => {
-            let _ = MoveToEx(hdc, cx - s, cy + s, None);
-            let _ = LineTo(hdc, cx + s, cy - s);
-            let _ = MoveToEx(hdc, cx + s, cy - s, None);
-            let _ = LineTo(hdc, cx + 1, cy - s);
-            let _ = MoveToEx(hdc, cx + s, cy - s, None);
-            let _ = LineTo(hdc, cx + s, cy - 1);
-        }
-    }
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_letter_badge(hdc: HDC, rc: RECT, letter: &str, col: COLORREF, dpi: u32) {
-    let font = create_ui_font(scale_px(16, dpi), WEIGHT_BOLD);
-    let old_f = SelectObject(hdc, font);
-    SetTextColor(hdc, col);
-    let mut tr = rc;
-    draw_text_str(hdc, letter, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, old_f);
-    let _ = DeleteObject(font);
-}
-
-unsafe fn draw_step_tool_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let r = scale_px(8, dpi).max(6);
-    let br = CreateSolidBrush(col);
-    let pen = CreatePen(PS_SOLID, 1, col);
-    let ob = SelectObject(hdc, br);
-    let op = SelectObject(hdc, pen);
-    let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(br);
-    let _ = DeleteObject(pen);
-
-    let font = create_ui_font(scale_px(11, dpi), WEIGHT_BOLD);
-    let old_f = SelectObject(hdc, font);
-    SetTextColor(hdc, rgb(8, 10, 18));
-    let mut tr = rc;
-    draw_text_str(hdc, "1", &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, old_f);
-    let _ = DeleteObject(font);
-}
-
-unsafe fn draw_blur_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let c = scale_px(4, dpi).max(3);
-    let br_hi = CreateSolidBrush(col);
-    let br_lo = CreateSolidBrush(rgb(96, 108, 144));
-    for r in 0..3 {
-        for k in 0..3 {
-            let x0 = cx - (c * 3) / 2 + k * c;
-            let y0 = cy - (c * 3) / 2 + r * c;
-            let cell = RECT {
-                left: x0,
-                top: y0,
-                right: x0 + c - 1,
-                bottom: y0 + c - 1,
-            };
-            let _ = FillRect(hdc, &cell, if (r + k) % 2 == 0 { br_hi } else { br_lo });
-        }
-    }
-    let _ = DeleteObject(br_hi);
-    let _ = DeleteObject(br_lo);
-}
-
-unsafe fn draw_undo_redo_icon(hdc: HDC, rc: RECT, undo: bool, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(6, dpi).max(4);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    if undo {
-        let _ = MoveToEx(hdc, cx - s, cy - 1, None);
-        let _ = LineTo(hdc, cx + s - 1, cy - 1);
-        let _ = LineTo(hdc, cx + s - 1, cy + s - 1);
-        let _ = MoveToEx(hdc, cx - s, cy - 1, None);
-        let _ = LineTo(hdc, cx - s + 4, cy - 5);
-        let _ = MoveToEx(hdc, cx - s, cy - 1, None);
-        let _ = LineTo(hdc, cx - s + 4, cy + 3);
-    } else {
-        let _ = MoveToEx(hdc, cx + s, cy - 1, None);
-        let _ = LineTo(hdc, cx - s + 1, cy - 1);
-        let _ = LineTo(hdc, cx - s + 1, cy + s - 1);
-        let _ = MoveToEx(hdc, cx + s, cy - 1, None);
-        let _ = LineTo(hdc, cx + s - 4, cy - 5);
-        let _ = MoveToEx(hdc, cx + s, cy - 1, None);
-        let _ = LineTo(hdc, cx + s - 4, cy + 3);
-    }
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_trash_icon(hdc: HDC, rc: RECT, col: COLORREF, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let s = scale_px(6, dpi).max(5);
-    let pen = CreatePen(PS_SOLID, scale_px(2, dpi).max(1), col);
-    let op = SelectObject(hdc, pen);
-    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = MoveToEx(hdc, cx - s, cy - s + 2, None);
-    let _ = LineTo(hdc, cx + s, cy - s + 2);
-    let _ = MoveToEx(hdc, cx - 2, cy - s, None);
-    let _ = LineTo(hdc, cx + 2, cy - s);
-    let _ = Rectangle(hdc, cx - s + 2, cy - s + 2, cx + s - 2, cy + s);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn draw_color_dropdown_label(
-    hdc: HDC,
-    rc: RECT,
-    label: &str,
-    col: Option<Rgba>,
-    dpi: u32,
-) {
-    let cy = (rc.top + rc.bottom) / 2;
-    let r = scale_px(6, dpi).max(5);
-    let sx = rc.left + scale_px(13, dpi);
-    match col {
-        Some(c) => {
-            let br = CreateSolidBrush(rgb(c.r, c.g, c.b));
-            let pen = CreatePen(PS_SOLID, 1, rgb(220, 226, 240));
-            let ob = SelectObject(hdc, br);
-            let op = SelectObject(hdc, pen);
-            let _ = Ellipse(hdc, sx - r, cy - r, sx + r, cy + r);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            let _ = DeleteObject(br);
-            let _ = DeleteObject(pen);
-        }
-        None => {
-            let pen = CreatePen(PS_SOLID, 1, theme::INK_SECONDARY);
-            let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            let op = SelectObject(hdc, pen);
-            let _ = Ellipse(hdc, sx - r, cy - r, sx + r, cy + r);
-            let _ = MoveToEx(hdc, sx - r + 2, cy + r - 2, None);
-            let _ = LineTo(hdc, sx + r - 2, cy - r + 2);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            let _ = DeleteObject(pen);
-        }
-    }
-
-    let font = create_ui_font(scale_px(12, dpi), WEIGHT_SEMIBOLD);
-    let old_f = SelectObject(hdc, font);
-    SetTextColor(hdc, theme::INK_PRIMARY);
-    let mut tr = RECT {
-        left: sx + r + scale_px(6, dpi),
+    let lbl_rc = RECT {
+        left: rc.left + pad_x,
         top: rc.top,
-        right: rc.right - scale_px(14, dpi),
+        right: rc.left + pad_x + label_w,
         bottom: rc.bottom,
     };
-    draw_text_str(hdc, label, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, old_f);
-    let _ = DeleteObject(font);
-    draw_down_caret(hdc, rc.right - scale_px(8, dpi), cy, theme::INK_SECONDARY, dpi);
+    hud.draw_text(lbl_rc, label, font_px, false, false, COL_INK_PRIMARY);
+
+    if let Some(k) = kbd {
+        let k_rc = RECT {
+            left: lbl_rc.right + kbd_gap,
+            top: rc.top + scale_px(5, dpi),
+            right: rc.right - scale_px(7, dpi),
+            bottom: rc.bottom - scale_px(5, dpi),
+        };
+        hud.fill_rounded_rect(k_rc, 5.0 * scale, COL_KBD_BG, Some(COL_BORDER));
+        hud.draw_mono_text(k_rc, k, kbd_px, true, true, COL_GOLD);
+    }
+
+    hud.composite_onto_hdc(back_dc, back_slice, vw, vh);
+}
+
+#[cfg(test)]
+mod hud_preview_tests {
+    use super::*;
+
+    /// Renders a realistic 2-state visual QA preview PNG with native ClearType text when
+    /// RUNA_HUD_PREVIEW_OUT is set.
+    #[test]
+    fn hud_renders_antialiased_bars_without_panic() {
+        let vw = 1280i32;
+        let vh = 780i32;
+        unsafe {
+            let screen_dc = GetDC(HWND::default());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let (hbm, bits) = create_top_down_dib(screen_dc, vw, vh).expect("create preview dib");
+            let old_b = SelectObject(mem_dc, hbm);
+            let bgra = std::slice::from_raw_parts_mut(bits, (vw as usize) * (vh as usize) * 4);
+
+            for y in 0..vh {
+                for x in 0..vw {
+                    let idx = ((y * vw + x) * 4) as usize;
+                    let r = (14 + (x * 8) / vw) as u8;
+                    let g = (17 + (y * 10) / vh) as u8;
+                    let b = (26 + (x * 12) / vw) as u8;
+                    bgra[idx] = b;
+                    bgra[idx + 1] = g;
+                    bgra[idx + 2] = r;
+                    bgra[idx + 3] = 255;
+                }
+            }
+            let crop = VirtualRect::new(220, 230, 840, 340);
+            for y in crop.y..crop.bottom() {
+                for x in crop.x..crop.right() {
+                    let idx = ((y * vw + x) * 4) as usize;
+                    bgra[idx] = 44;
+                    bgra[idx + 1] = 36;
+                    bgra[idx + 2] = 30;
+                    bgra[idx + 3] = 255;
+                }
+            }
+
+            let mut st_top = SnipSession::default();
+            st_top.phase = OverlayPhase::Selecting;
+            st_top.quick_markup = true;
+            st_top.open_popup = OpenPopup::CaptureShape;
+            st_top.active_work = VirtualRect::new(0, 0, vw, vh);
+            st_top.dpi = 96;
+            render_hud_layer(&mut st_top, mem_dc, bgra, vw, vh);
+            assert!(st_top.buttons.len() >= 9);
+
+            let mut st_edit = SnipSession::default();
+            st_edit.phase = OverlayPhase::Editing;
+            st_edit.crop = Some(crop);
+            st_edit.tool = MarkupTool::Arrow;
+            st_edit.hover_action = Some(HitAction::Tool(MarkupTool::Ellipse));
+            st_edit.active_work = VirtualRect::new(0, 0, vw, vh);
+            st_edit.dpi = 96;
+            render_hud_layer(&mut st_edit, mem_dc, bgra, vw, vh);
+            if let Some(ellipse_btn) = st_edit
+                .buttons
+                .iter()
+                .find(|b| b.action == HitAction::Tool(MarkupTool::Ellipse))
+            {
+                st_edit.hover_tooltip = Some((ellipse_btn.rect, ellipse_btn.tooltip));
+                render_hud_layer(&mut st_edit, mem_dc, bgra, vw, vh);
+            }
+            assert!(st_edit.buttons.len() >= 25);
+
+            if let Ok(out_path) = std::env::var("RUNA_HUD_PREVIEW_OUT") {
+                let mut rgba = vec![0u8; bgra.len()];
+                for (d, s) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+                let png = clipboard::encode_png_bytes(&rgba, vw as u32, vh as u32)
+                    .expect("encode preview png");
+                std::fs::write(&out_path, &png).expect("write preview png");
+            }
+
+            SelectObject(mem_dc, old_b);
+            let _ = DeleteObject(hbm);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+        }
+    }
 }

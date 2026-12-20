@@ -1,12 +1,13 @@
 #![allow(dead_code)]
-use crate::screen::draw_text_str;
+use crate::screen::{create_top_down_dib, draw_text_str};
+use crate::snip::hud::{HudCanvas, HudIcon};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, LineTo, MoveToEx, RoundRect,
-    SelectObject, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DT_CENTER, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT,
-    OUT_DEFAULT_PRECIS, PS_SOLID,
+    BitBlt, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
+    GdiFlush, LineTo, MoveToEx, RoundRect, SelectObject, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD,
+    FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, OUT_DEFAULT_PRECIS, PS_SOLID, SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
@@ -207,19 +208,50 @@ pub unsafe fn draw_pill_button(
     );
 }
 
-/// Crisp geometric Close ("X") icon drawn with vector strokes.
-pub unsafe fn draw_close_icon(hdc: HDC, rect: RECT, color: COLORREF, stroke: i32) {
-    let cx = (rect.left + rect.right) / 2;
-    let cy = (rect.top + rect.bottom) / 2;
-    let d = ((rect.right - rect.left).min(rect.bottom - rect.top) / 5).max(4);
-    let pen = CreatePen(PS_SOLID, stroke.max(1), color);
-    let op = SelectObject(hdc, pen);
-    let _ = MoveToEx(hdc, cx - d, cy - d, None);
-    let _ = LineTo(hdc, cx + d + 1, cy + d + 1);
-    let _ = MoveToEx(hdc, cx + d, cy - d, None);
-    let _ = LineTo(hdc, cx - d - 1, cy + d + 1);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
+/// Composites an anti-aliased tiny-skia vector HudIcon cleanly over any Win32 HDC background.
+unsafe fn blit_hud_icon_to_hdc(hdc: HDC, rect: RECT, icon: HudIcon, color: COLORREF) {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 2 || h <= 2 {
+        return;
+    }
+    let mem_dc = CreateCompatibleDC(hdc);
+    if mem_dc.is_invalid() {
+        return;
+    }
+    let Ok((hbm, bits)) = create_top_down_dib(hdc, w, h) else {
+        let _ = DeleteDC(mem_dc);
+        return;
+    };
+    let old_b = SelectObject(mem_dc, hbm);
+    let _ = BitBlt(mem_dc, 0, 0, w, h, hdc, rect.left, rect.top, SRCCOPY);
+    let _ = GdiFlush();
+
+    let r = (color.0 & 0xFF) as u8;
+    let g = ((color.0 >> 8) & 0xFF) as u8;
+    let b = ((color.0 >> 16) & 0xFF) as u8;
+    let scale = ((w.min(h) as f32) / 26.0).clamp(0.85, 2.2);
+    if let Some(mut canvas) = HudCanvas::new(0, 0, w, h) {
+        let local_rc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        canvas.draw_icon(local_rc, icon, (r, g, b, 255), scale);
+        let slice = std::slice::from_raw_parts_mut(bits, (w as usize) * (h as usize) * 4);
+        canvas.composite_onto_bgra(slice, w, h);
+    }
+
+    let _ = BitBlt(hdc, rect.left, rect.top, w, h, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_b);
+    let _ = DeleteObject(hbm);
+    let _ = DeleteDC(mem_dc);
+}
+
+/// Crisp anti-aliased Close ("X") icon drawn with tiny-skia vector strokes.
+pub unsafe fn draw_close_icon(hdc: HDC, rect: RECT, color: COLORREF, _stroke: i32) {
+    blit_hud_icon_to_hdc(hdc, rect, HudIcon::Close, color);
 }
 
 /// Crisp geometric Chevron Left/Right icon drawn with vector strokes.
@@ -243,21 +275,9 @@ pub unsafe fn draw_chevron_icon(hdc: HDC, rect: RECT, right: bool, color: COLORR
     let _ = DeleteObject(pen);
 }
 
-/// Crisp geometric Eyedropper icon for Color Picker "Pick Again" button.
-pub unsafe fn draw_eyedropper_icon(hdc: HDC, rect: RECT, color: COLORREF, stroke: i32) {
-    let cx = (rect.left + rect.right) / 2;
-    let cy = (rect.top + rect.bottom) / 2;
-    let s = ((rect.right - rect.left).min(rect.bottom - rect.top) / 4).max(4);
-    let pen = CreatePen(PS_SOLID, stroke.max(1), color);
-    let op = SelectObject(hdc, pen);
-    // Pipette diagonal shaft (bottom-left tip to top-right bulb)
-    let _ = MoveToEx(hdc, cx - s, cy + s, None);
-    let _ = LineTo(hdc, cx + s, cy - s);
-    // Crossbar near bulb
-    let _ = MoveToEx(hdc, cx, cy - s, None);
-    let _ = LineTo(hdc, cx + s, cy);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(pen);
+/// Crisp anti-aliased Lucide-style Eyedropper (Pipette) icon for Color Picker "Pick Again" button.
+pub unsafe fn draw_eyedropper_icon(hdc: HDC, rect: RECT, color: COLORREF, _stroke: i32) {
+    blit_hud_icon_to_hdc(hdc, rect, HudIcon::Eyedropper, color);
 }
 
 #[cfg(test)]

@@ -66,12 +66,6 @@ pub enum MarkupTool {
     Blur,
 }
 
-impl MarkupTool {
-    pub fn is_shape(self) -> bool {
-        matches!(self, Self::Rect | Self::Ellipse | Self::Line | Self::Arrow)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pt {
     pub x: f32,
